@@ -1,3 +1,13 @@
+# v15.11 Integrated exact story response recovery with strict media identity + transport RETRY classification
+# v15.10 Verified Canonical Reel Fallback Restoration
+# Restores the successful v14.5 canonical /reel/<id> yt-dlp fallback as the FIRST
+# exact-ID probe after guarded foreground/structured extraction. All newer
+# player/network diagnostics and strict media integrity gates remain untouched.
+# v15.9 Exact Reel Request/Response Evidence Audit + Conservative Source Recovery
+# v15.8 Exact Reel Network Response Correlation + Validated MP4 Recovery
+# v15.7 Target Player Playback Diagnostics and Exact-Media Recovery
+# v15.6 Exact Canonical Reel Player Recovery
+# v15.5 Bounded Exact share/v yt-dlp Extraction Fix
 # v15.4 NO_ACCESS Audience/Permission Classification
 # v15.3 Zero-Evidence Exact-Post Structured Recovery + Listener Cleanup Fix
 # Preserves every v15.2 feature; recovers exact canonical-post media from identity-bound serialized data before RETRY.
@@ -8824,6 +8834,405 @@ def _fb_v1244_info_matches_target(info: dict, target_id: str, title_hint: str = 
     return False
 
 
+def _fb_v155_is_parser_failure(error: str) -> bool:
+    """Extractor errors cannot be solved by trying a different video format."""
+    msg = str(error or "").lower()
+    return any(token in msg for token in (
+        "cannot parse data", "unable to extract", "unsupported url",
+        "no video formats found", "requested content is not available",
+    ))
+
+
+def _fb_v155_yt_dlp_format_order(ffmpeg_available: bool) -> list[str]:
+    if ffmpeg_available:
+        return ["bestvideo+bestaudio/best", "best"]
+    return [
+        "best[ext=mp4][height<=1080]/best[protocol^=http][height<=1080]/best",
+        "best[ext=mp4]/best", "best",
+    ]
+
+
+# v15.6: exact canonical Reel player recovery for /share/v/ with 0 foreground media.
+# This deliberately opens an isolated tab in the already-authenticated context.
+# It accepts only a canonical numeric Reel identity and a direct URL attached to
+# the ONE visible video element. A background network response is not proof.
+def _fb_v156_exact_reel_player_candidates(page, target_id: str) -> tuple[list[dict], str]:
+    target_id = str(target_id or '').strip()
+    if not target_id.isdigit():
+        return [], 'missing numeric video id'
+    try:
+        page_url = str(page.url or '')
+        canon = _extract_canonical_fb_reel_id_from_page(page)
+        ids = set(re.findall(r'/(?:reel|reels|videos?)/(\d{6,})(?:[/?#]|$)', page_url, re.I))
+        if canon:
+            ids.add(canon)
+        # We navigated to /reel/<target>. An explicit differing canonical id
+        # invalidates the page; don't trust a recommendation or redirect.
+        if canon and canon != target_id:
+            return [], f'canonical identity mismatch: expected={target_id}, got={canon}'
+        if target_id not in ids:
+            return [], f'canonical reel identity unproven: url={page_url[:160]}'
+        rows = page.evaluate(r"""
+        () => {
+          const W=innerWidth||1600, H=innerHeight||1000;
+          const matches=[];
+          for (const v of document.querySelectorAll('video')) {
+            const r=v.getBoundingClientRect(), s=getComputedStyle(v);
+            const x=Math.max(0, Math.min(W,r.right)-Math.max(0,r.left));
+            const y=Math.max(0, Math.min(H,r.bottom)-Math.max(0,r.top));
+            if (x<120 || y<120 || s.display==='none' || s.visibility==='hidden' ||
+                parseFloat(s.opacity||'1')<=0) continue;
+            matches.push({el:v, area:x*y});
+          }
+          matches.sort((a,b)=>b.area-a.area);
+          // More than one visible video can represent a feed/recommendation;
+          // require a single unambiguous active player.
+          if (matches.length!==1) return {count:matches.length, urls:[]};
+          const v=matches[0].el;
+          const urls=[v.currentSrc||'',v.src||'',v.getAttribute('src')||'',
+            ...Array.from(v.querySelectorAll('source[src]')).map(x=>x.src||'')];
+          return {count:1, urls:Array.from(new Set(urls)).filter(Boolean)};
+        }
+        """) or {}
+        count = int(rows.get('count') or 0)
+        if count != 1:
+            return [], f'expected one visible target player, found={count}'
+        candidates=[]
+        for u in rows.get('urls') or []:
+            u=str(u or '').strip()
+            if not u or u.startswith(('blob:', 'data:')):
+                continue
+            if not _looks_like_real_fb_media_url(u):
+                continue
+            if not any(k in u.lower() for k in ('.mp4','.m4v','.mov')):
+                continue
+            candidates.append({'src':u,'type':'video','score':12000000+_media_quality_score(u),
+                               'reason':'v15.6-exact-reel-visible-player','target_id':target_id})
+        return _dedupe_ordered(candidates), ('direct active-video URL found' if candidates else 'active player has no direct media URL')
+    except Exception as exc:
+        return [], f'active player inspect failed: {type(exc).__name__}: {str(exc)[:160]}'
+
+
+def _fb_v157_target_player_state(page) -> dict:
+    """Observe the sole visible video without trusting any unrelated feed media.
+
+    ResourceTiming URLs are diagnostic only: they are not media ownership proof.
+    """
+    try:
+        raw = page.evaluate(r"""
+        () => {
+          const W=innerWidth||1600,H=innerHeight||1000;
+          const players=Array.from(document.querySelectorAll('video')).map(v=>{
+            const r=v.getBoundingClientRect(),s=getComputedStyle(v);
+            const w=Math.max(0,Math.min(W,r.right)-Math.max(0,r.left));
+            const h=Math.max(0,Math.min(H,r.bottom)-Math.max(0,r.top));
+            return {v,area:w*h,visible:w>=120&&h>=120&&s.display!=='none'&&
+              s.visibility!=='hidden'&&parseFloat(s.opacity||'1')>0};
+          }).filter(x=>x.visible).sort((a,b)=>b.area-a.area);
+          const result={visible_count:players.length,media_requests:0,
+            ready_state:-1,network_state:-1,paused:true,current_time:0,
+            duration:null,source_kind:'none',video_width:0,video_height:0};
+          // Resource timing is a diagnostic hint, never proof of ownership.
+          result.media_requests=performance.getEntriesByType('resource').filter(e=>
+            /\.(?:mp4|m4v|m3u8|mpd)(?:[?#]|$)|\/video\/|\/videoplayback\/|dash/i.test(e.name)
+          ).length;
+          if (players.length!==1) return result;
+          const v=players[0].v,src=String(v.currentSrc||v.src||'');
+          result.ready_state=v.readyState;
+          result.network_state=v.networkState;
+          result.paused=v.paused;
+          result.current_time=Number(v.currentTime||0);
+          result.duration=Number.isFinite(v.duration)?v.duration:null;
+          result.video_width=v.videoWidth||0;
+          result.video_height=v.videoHeight||0;
+          result.source_kind=src.startsWith('blob:')?'blob':src.startsWith('http')?'http':
+            src.startsWith('data:')?'data':'none';
+          return result;
+        }
+        """) or {}
+        return raw if isinstance(raw, dict) else {}
+    except Exception as exc:
+        return {'inspection_error': type(exc).__name__}
+
+
+def _fb_v157_start_verified_player(page, target_id: str) -> tuple[bool, str]:
+    """Start exactly one visible target player; no blind screen-coordinate clicks."""
+    if not str(target_id or '').isdigit():
+        return False, 'missing target id'
+    canon = _extract_canonical_fb_reel_id_from_page(page)
+    if canon and canon != str(target_id):
+        return False, 'canonical mismatch'
+    if not re.search(r'/reel(?:s)?/' + re.escape(str(target_id)) + r'(?:[/?#]|$)',
+                     str(page.url or ''), re.I):
+        return False, 'target Reel path missing'
+    try:
+        value = page.evaluate(r"""
+        () => {
+          const W=innerWidth||1600,H=innerHeight||1000;
+          const a=Array.from(document.querySelectorAll('video')).map(v=>{
+            const r=v.getBoundingClientRect(),s=getComputedStyle(v);
+            const w=Math.max(0,Math.min(W,r.right)-Math.max(0,r.left));
+            const h=Math.max(0,Math.min(H,r.bottom)-Math.max(0,r.top));
+            return {v,visible:w>=120&&h>=120&&s.display!=='none'&&
+              s.visibility!=='hidden'&&parseFloat(s.opacity||'1')>0};
+          }).filter(x=>x.visible);
+          if(a.length!==1) return 'ambiguous visible players: '+a.length;
+          const v=a[0].v;
+          try {v.muted=true;v.play().catch(()=>{});return 'play requested';}
+          catch(e) {return 'play failed: '+String(e).slice(0,100);}
+        }
+        """)
+        return value == 'play requested', str(value or 'unknown')
+    except Exception as exc:
+        return False, 'play evaluation failed: ' + type(exc).__name__
+
+
+def _fb_v159_classify_network_url(url: str, content_type: str = '',
+                                   resource_type: str = '', status: int = 0,
+                                   headers: dict | None = None) -> dict | None:
+    """Classify exact Reel TAB media evidence; do not claim ownership from a URL.
+
+    Keep HTTP errors and non-video transport responses for diagnostics. Never
+    include authentication tokens / signed URL queries in the human-readable log.
+    This is an evidence collector, NOT an authority to download media.
+    """
+    try:
+        u = urlparse(str(url or ''))
+        if u.scheme not in ('https', 'http'):
+            return None
+        host = (u.hostname or '').lower()
+        if not (host == 'facebook.com' or host.endswith('.facebook.com') or
+                host == 'fbcdn.net' or host.endswith('.fbcdn.net')):
+            return None
+        path = (u.path or '').lower()
+        ct = str(content_type or '').split(';', 1)[0].strip().lower()
+        kind = str(resource_type or '').lower()
+        if ct.startswith('image/') or ct in ('text/html', 'application/json'):
+            return None
+        h = {str(k).lower():str(v) for k,v in (headers or {}).items()}
+        is_video = ct.startswith('video/')
+        is_audio = ct.startswith('audio/')
+        is_manifest = ('mpegurl' in ct or 'dash+xml' in ct or
+                       path.endswith(('.m3u8', '.mpd')))
+        is_media_path = path.endswith(('.mp4', '.m4v', '.mov', '.m4s', '.ts', '.webm'))
+        # Facebook often returns application/octet-stream for media with an
+        # opaque path, and Chromium labels such requests xhr/fetch or other.
+        # Such requests need inspection, not automatic acceptance.
+        opaque_media = ct in ('application/octet-stream', 'binary/octet-stream')
+        query_keys = {str(k).lower() for k in parse_qs(u.query)}
+        hint = bool({'bytestart','byteend','start','end','range','efg','oe','oh'} & query_keys)
+        if not (is_video or is_audio or is_manifest or is_media_path or
+                kind == 'media' or
+                (opaque_media and (hint or 'video' in path or 'play' in path))):
+            return None
+        category = ('manifest' if is_manifest else 'audio' if is_audio else
+                    'video' if is_video else 'segment' if path.endswith(('.m4s','.ts'))
+                    else 'opaque')
+        content_range = h.get('content-range', '')
+        range_requested = h.get('request-range', '') or h.get('range', '')
+        # Avoid treating an HTTP 206 partial response as a complete movie.
+        return {
+            'url':str(url),'host':host,'path_suffix':path[-64:],
+            'category':category,'content_type':ct,'request_type':kind,
+            'status':int(status or 0),'content_range':bool(content_range),
+            'range_requested':bool(range_requested),
+            'content_length':h.get('content-length', '')[:24],
+            'is_partial': bool(int(status or 0)==206 or content_range or range_requested
+                               or {'bytestart','byteend'} & query_keys),
+            'phase':'unknown',
+        }
+    except Exception:
+        return None
+
+
+def _fb_v158_classify_player_response(response) -> dict | None:
+    """Capture all relevant exact-tab responses, including 206/403 and MSE hints."""
+    try:
+        hdr = response.headers or {}
+        req = response.request
+        extra = dict(hdr)
+        try:
+            for name in ('range',):
+                value = req.header_value(name)
+                if value:
+                    extra['request-'+name] = value
+        except Exception:
+            pass
+        return _fb_v159_classify_network_url(
+            response.url, hdr.get('content-type', ''), req.resource_type,
+            response.status, extra
+        )
+    except Exception:
+        return None
+
+
+def _fb_v159_classify_failed_request(request) -> dict | None:
+    try:
+        url = request.url
+        hdr = request.headers or {}
+        row = _fb_v159_classify_network_url(
+            url, '', request.resource_type, 0, dict(hdr))
+        if row:
+            row['failed'] = True
+        return row
+    except Exception:
+        return None
+
+
+def _fb_v159_network_report(rows: list[dict], *, cap: int = 12) -> dict:
+    """Deterministic structured summary; no signed URL or cookie leakage."""
+    from collections import Counter
+    counts = Counter(str(row.get('category') or 'unknown') for row in rows)
+    statuses = Counter(str(row.get('status') or 'failed') for row in rows)
+    phases = Counter(str(row.get('phase') or 'unknown') for row in rows)
+    samples = [{k:r.get(k) for k in (
+        'host','path_suffix','content_type','request_type','status',
+        'is_partial','content_length','phase','failed'
+    )} for r in rows[:cap]]
+    return {'total':len(rows),'types':dict(counts),'statuses':dict(statuses),
+            'phases':dict(phases),'samples':samples}
+
+
+def _fb_v158_response_candidate(rows: list[dict], player_state: dict,
+                                target_id: str) -> tuple[list[dict], str]:
+    """Only one dedicated-tab browser MEDIA request may become a direct candidate.
+
+    URL-based background candidates are insufficient proof.  Require verified
+    target canonical page (checked by caller), a *single* active player whose
+    playback progressed, and a unique Chromium media request with video MIME.
+    Multiple video streams remain RETRY rather than choosing the largest one.
+    """
+    videos = []
+    manifests = 0
+    audio = 0
+    unknown = 0
+    for row in rows or []:
+        category = str(row.get('category') or '')
+        if row.get('status') != 200 or row.get('is_partial') or row.get('failed'):
+            unknown += 1
+            continue
+        if category == 'manifest':
+            manifests += 1
+        elif category == 'audio':
+            audio += 1
+        elif category == 'video':
+            if (row.get('request_type') == 'media'
+                    and str(row.get('content_type') or '').startswith('video/')
+                    and _looks_like_real_fb_media_url(str(row.get('url') or ''))):
+                videos.append(row)
+            else:
+                unknown += 1
+        else:
+            unknown += 1
+    if int(player_state.get('visible_count') or 0) != 1:
+        return [], f'player not unique; video={len(videos)}, manifest={manifests}, audio={audio}, other={unknown}'
+    if bool(player_state.get('paused', True)):
+        return [], f'player paused; video={len(videos)}, manifest={manifests}, audio={audio}, other={unknown}'
+    if float(player_state.get('current_time') or 0) < 1.0:
+        return [], f'player did not progress; video={len(videos)}, manifest={manifests}, audio={audio}, other={unknown}'
+    # A manifest, audio track, opaque response, or independent segment means
+    # a single video response cannot prove the *complete* video on its own.
+    if manifests or audio or unknown:
+        return [], f'ambiguous or segmented stream: video={len(videos)}, manifest={manifests}, audio={audio}, other={unknown}'
+    if len(videos) != 1:
+        return [], f'exact video response count={len(videos)}, manifest={manifests}, audio={audio}, other={unknown}'
+    row = videos[0]
+    return [{
+        'src': row['url'], 'type': 'video', 'score': 12500000,
+        'reason': 'v15.8-single-exact-page-active-player-media-response',
+        'target_id': str(target_id),
+    }], 'one active-player-correlated video MIME media response; standalone validation required'
+
+
+def _fb_v156_try_exact_reel_player(context, target_id: str, title: str) -> tuple[str, str]:
+    target_id = str(target_id or '').strip()
+    if not target_id.isdigit():
+        return 'RETRY', 'exact Reel player requires numeric identity'
+    page = None
+    responses = []
+    phase = {'value': 'navigation'}
+    def _on_exact_media_response(response):
+        row = _fb_v158_classify_player_response(response)
+        if row is not None and len(responses) < 200:
+            row['phase'] = phase['value']
+            responses.append(row)
+    def _on_exact_media_failed(request):
+        row = _fb_v159_classify_failed_request(request)
+        if row is not None and len(responses) < 200:
+            row['phase'] = phase['value']
+            responses.append(row)
+    try:
+        page = context.new_page()
+        page.on('response', _on_exact_media_response)
+        page.on('requestfailed', _on_exact_media_failed)
+        target_url = f'https://www.facebook.com/reel/{target_id}/'
+        page.goto(target_url, wait_until='domcontentloaded', timeout=45000)
+        page.wait_for_timeout(1300)
+        initial_state = _fb_v157_target_player_state(page)
+        candidates, detail = _fb_v156_exact_reel_player_candidates(page, target_id)
+        if not candidates:
+            # The normal browser may create its currentSrc only AFTER playback.
+            # A request from a background recommendation is NOT accepted.
+            phase['value'] = 'playback'
+            played, playback_detail = _fb_v157_start_verified_player(page, target_id)
+            if played:
+                for delay_ms in (500, 900, 1500, 2000):
+                    page.wait_for_timeout(delay_ms)
+                    candidates, detail = _fb_v156_exact_reel_player_candidates(page, target_id)
+                    if candidates:
+                        break
+            final_state = _fb_v157_target_player_state(page)
+            # Response callback has covered navigation and playback; only candidates
+            # from the isolated, proven target Reel tab can reach this gate.
+            if not candidates:
+                candidates, network_detail = _fb_v158_response_candidate(
+                    responses, final_state, target_id
+                )
+                if candidates:
+                    detail = network_detail
+                else:
+                    detail += '; network=' + network_detail
+            logger.info(
+                f'FB v15.9 target-tab request/response diagnostics: target={target_id}, '
+                f'report={_fb_v159_network_report(responses)}'
+            )
+            logger.info(
+                f'FB v15.7 exact player diagnostics: target={target_id}, '
+                f'initial={initial_state}, playback={playback_detail}, '
+                f'final={final_state}, candidates={len(candidates)}'
+            )
+        logger.info(f'FB v15.7 exact player: target={target_id}, candidates={len(candidates)}, detail={detail}')
+        if not candidates:
+            return 'RETRY', f'exact Reel player: {detail}'
+        clear_temp()
+        try:
+            dst, size = _download_best_candidate(context, candidates,
+                          os.path.join(TEMP_DIR, 'fb_0001'), referer=target_url)
+            if not dst or size <= 0:
+                clear_temp()
+                return 'RETRY', 'exact Reel player downloaded no valid standalone video'
+            if move_files(title):
+                return 'SUCCESS', ''
+            clear_temp()
+            return 'RETRY', 'exact Reel player output did not pass final media gate'
+        except Exception as exc:
+            clear_temp()
+            return 'RETRY', f'exact Reel player download failed: {exc}'
+    except Exception as exc:
+        return 'RETRY', f'exact Reel player navigation failed: {type(exc).__name__}: {str(exc)[:160]}'
+    finally:
+        if page is not None:
+            try:
+                page.remove_listener('response', _on_exact_media_response)
+                page.remove_listener('requestfailed', _on_exact_media_failed)
+            except Exception:
+                pass
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
 def _download_share_v_exact_ytdlp_v1244(
     context,
     original_url: str,
@@ -8831,112 +9240,141 @@ def _download_share_v_exact_ytdlp_v1244(
     target_id: str,
     title: str,
 ):
-    """Download /share/v/ only through exact target-id yt-dlp URLs.
+    """Exact /share/v/ fallback with one extraction per URL (v15.5).
 
-    Returns (status, error).  It never falls back to broad page candidates.
+    An extractor failure is independent of the requested media format. Keep URL
+    alternatives, but never turn a thumbnail or an unrelated video into SUCCESS.
     """
     target_id = str(target_id or "").strip()
-    if not target_id:
-        return "RETRY", "Facebook share/v exact fallback has no canonical video id"
+    if not target_id or not target_id.isdigit():
+        return "RETRY", "Facebook share/v exact fallback has no canonical numeric video id"
 
     clear_temp()
-
     ffmpeg_path = _find_ffmpeg()
     cookiefile = _fb_v1244_export_context_cookies(context)
     if not cookiefile and os.path.exists(COOKIES_FILE):
         cookiefile = os.path.abspath(COOKIES_FILE)
 
+    # v15.10: v14.5 successfully downloaded the verified target by passing
+    # the canonical Reel URL to yt-dlp. v15.5 accidentally omitted that URL,
+    # leaving only /share/v/ and /watch/ variants that all returned parse errors.
+    # Target numeric ID was already established from the authenticated target
+    # page; this fallback never probes a generic/recommended video URL.
+    canonical_reel = f"https://www.facebook.com/reel/{target_id}"
     exact_urls = []
-    for u in [
-        resolved_url,
-        original_url,
+    for u in (
+        canonical_reel, resolved_url, original_url,
         f"https://www.facebook.com/watch/?v={target_id}",
         f"https://m.facebook.com/watch/?v={target_id}",
         f"https://mbasic.facebook.com/watch/?v={target_id}",
-    ]:
+    ):
         u = str(u or "").strip()
         if u and u not in exact_urls:
             exact_urls.append(u)
 
-    formats = [
-        "best[ext=mp4][height<=1080]/best[protocol^=http][height<=1080]/best",
-        "best[ext=mp4]/best",
-        "best",
-    ]
-
+    formats = _fb_v155_yt_dlp_format_order(bool(ffmpeg_path))
+    logger.info(
+        f"FB v15.10 restoring v14.5 verified canonical Reel recovery: "
+        f"target={target_id}, first_url={canonical_reel}"
+    )
     last_error = ""
-    for exact_url in exact_urls:
-        for fmt in formats:
+    diagnostics = {"parse_errors": 0, "identity_rejections": 0,
+                   "download_errors": 0, "urls_attempted": 0}
+    try:
+        for exact_url in exact_urls:
+            diagnostics["urls_attempted"] += 1
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "format": formats[0],
+                "outtmpl": os.path.join(TEMP_DIR, "%(title).120s.%(ext)s"),
+                "overwrites": True,
+                "socket_timeout": 30,
+                "retries": 2,
+                "fragment_retries": 2,
+                "http_headers": {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/123.0.0.0 Safari/537.36"
+                    ),
+                    "Referer": resolved_url or original_url or "https://www.facebook.com/",
+                    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+                },
+            }
+            if cookiefile:
+                opts["cookiefile"] = cookiefile
+            if ffmpeg_path:
+                opts["ffmpeg_location"] = os.path.dirname(ffmpeg_path)
+                opts["merge_output_format"] = "mp4"
+
+            logger.info(
+                f"FB v15.5 exact share/v extraction: target={target_id}, "
+                f"url={exact_url}, attempt={diagnostics['urls_attempted']}/{len(exact_urls)}, "
+                f"ffmpeg={'yes' if ffmpeg_path else 'no'}"
+            )
             try:
-                ydl_opts = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "noplaylist": True,
-                    "format": fmt,
-                    "outtmpl": os.path.join(TEMP_DIR, "%(title).120s.%(ext)s"),
-                    "overwrites": True,
-                    "socket_timeout": 30,
-                    "retries": 2,
-                    "fragment_retries": 2,
-                    "http_headers": {
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) "
-                            "Chrome/123.0.0.0 Safari/537.36"
-                        ),
-                        "Referer": resolved_url or original_url or "https://www.facebook.com/",
-                        "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-                    },
-                }
-                if cookiefile:
-                    ydl_opts["cookiefile"] = cookiefile
-                if ffmpeg_path:
-                    ydl_opts["ffmpeg_location"] = os.path.dirname(ffmpeg_path)
-                    ydl_opts["merge_output_format"] = "mp4"
-                else:
-                    logger.warning("未找到 ffmpeg，FB v12.44 share/v exact yt-dlp 將使用單檔格式")
-
-                logger.info(
-                    f"FB v12.44 exact share/v yt-dlp probe: target={target_id}, "
-                    f"url={exact_url}, fmt={fmt}"
-                )
-
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                # 'format' does not influence the Facebook HTML/JSON extractor.
+                # Parse only once before attempting format variants.
+                with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(exact_url, download=False)
-
-                if not _fb_v1244_info_matches_target(info, target_id, title):
-                    last_error = (
-                        f"yt-dlp extracted info did not prove target id {target_id}; "
-                        "skip to avoid wrong video"
-                    )
-                    logger.warning(f"FB v12.44 exact share/v id guard rejected: {last_error}")
-                    continue
-
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(exact_url, download=True)
-
-                if not _fb_v1244_info_matches_target(info, target_id, title):
-                    clear_temp()
-                    last_error = f"yt-dlp download result did not prove target id {target_id}"
-                    logger.warning(f"FB v12.44 exact share/v download rejected: {last_error}")
-                    continue
-
-                clean_title = _clean_fb_post_title_for_path(title, fallback=_fb_reel_fallback_title(exact_url))
-                if move_files(clean_title):
-                    logger.info(f"FB v12.44 exact share/v yt-dlp completed: target={target_id}, title={clean_title}")
-                    return "SUCCESS", ""
-
-                last_error = "yt-dlp exact share/v downloaded but move_files found no valid media"
-
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"FB v12.44 exact share/v yt-dlp failed: {last_error}")
+                diagnostics["parse_errors"] += 1
+                logger.warning(f"FB v15.5 exact extractor failure: {last_error}")
+                # Continue with another exact URL form; not with the same URL's formats.
+                continue
 
-    clear_temp()
-    return "RETRY", (
-        "Facebook share/v foreground=0 and exact target-id yt-dlp fallback failed; "
-        f"target={target_id}; {last_error or 'no exact video candidate'}"
+            if not _fb_v1244_info_matches_target(info, target_id, title):
+                diagnostics["identity_rejections"] += 1
+                last_error = f"yt-dlp extracted info did not prove target id {target_id}"
+                logger.warning(f"FB v15.5 exact share/v identity guard: {last_error}")
+                continue
+
+            # The content is identity-verified. Now (and only now) can format
+            # variants help; preserve the original format fallback sequence.
+            for fmt in formats:
+                try:
+                    download_opts = dict(opts, format=fmt)
+                    with yt_dlp.YoutubeDL(download_opts) as ydl:
+                        downloaded_info = ydl.extract_info(exact_url, download=True)
+                    if not _fb_v1244_info_matches_target(downloaded_info, target_id, title):
+                        clear_temp()
+                        diagnostics["identity_rejections"] += 1
+                        last_error = f"yt-dlp download result did not prove target id {target_id}"
+                        logger.warning(f"FB v15.5 exact share/v download rejected: {last_error}")
+                        break
+                    clean_title = _clean_fb_post_title_for_path(
+                        title, fallback=_fb_reel_fallback_title(exact_url)
+                    )
+                    if move_files(clean_title):
+                        logger.info(
+                            f"FB v15.5 exact share/v yt-dlp completed: "
+                            f"target={target_id}, title={clean_title}, format={fmt}"
+                        )
+                        return "SUCCESS", ""
+                    last_error = "yt-dlp exact share/v downloaded but move_files found no valid media"
+                    diagnostics["download_errors"] += 1
+                    clear_temp()
+                except Exception as e:
+                    last_error = str(e)
+                    diagnostics["download_errors"] += 1
+                    logger.warning(f"FB v15.5 exact share/v download failed: {last_error}")
+                    clear_temp()
+                    if _fb_v155_is_parser_failure(last_error):
+                        break
+    finally:
+        # Cookie file is generated by this method in TEMP_DIR, not a user profile.
+        # Existing clear_temp() owns removal even on failed extractions.
+        clear_temp()
+
+    detail = (
+        f"Facebook share/v exact target={target_id} unavailable to extractor; "
+        f"diagnostics={diagnostics}; last_error={last_error or 'no exact media candidate'}"
     )
+    logger.warning(f"FB v15.5 bounded exact-video fallback exhausted: {detail}")
+    return "RETRY", detail
 
 # ---------------------------------------------------------------------------
 
@@ -9358,9 +9796,14 @@ def _download_viewer_items(context, viewer_items, referer: str):
 
             except Exception as e:
                 failed_seen += 1
-                logger.debug(
-                    f"FB v12.47 candidate failed, try next: "
-                    f"pack={attempt_i}, cand={cand_i}/{len(candidates)}, error={e}"
+                # v15.13: preserve a safe underlying reason, not just failed=1.
+                # Never log CDN URL query strings, cookies or headers.
+                reason = re.sub(r'https?://\S+', '[media-url-redacted]', str(e or ''))
+                reason = re.sub(r'(?i)(cookie|authorization|token|signature|sig)\s*[:=]\s*\S+', r'\1=[redacted]', reason)
+                logger.warning(
+                    'FB v15.13 exact candidate failure: pack=%s, cand=%s/%s, '
+                    'error_type=%s, reason=%s',
+                    attempt_i, cand_i, len(candidates), type(e).__name__, reason[:300]
                 )
                 try:
                     folder = os.path.dirname(dst_base)
@@ -9417,6 +9860,123 @@ def _download_viewer_items(context, viewer_items, referer: str):
     logger.info(f"FB unique output media count={success_count}")
     return success_count, ordered_output_files
 
+
+
+
+def _fb_v1511_exact_story_response_recovery(page, viewer_items, referer: str):
+    """Recover an exact single story image from its OWN browser response.
+
+    Runs only after the normal single-photo download returned no output.  The
+    same visible media filename must be proven both before and after reload.
+    Responses are captured from the authenticated Facebook page and then
+    subjected to the normal image/size checks by _download_best_candidate().
+    """
+    if len(viewer_items or []) != 1 or not _is_explicit_story_post_url_v1217(referer, referer):
+        return []
+    pack = viewer_items[0]
+    if not isinstance(pack, dict):
+        return []
+    candidates = _fb_v1247_normalize_candidate_list(pack)
+    keys = {
+        os.path.basename(urlparse(str(c.get('src') or '').split('?')[0]).path)
+        for c in candidates if isinstance(c, dict) and c.get('src')
+    }
+    keys.discard('')
+    if len(keys) != 1:
+        logger.info('FB v15.11 story recovery refused: inconsistent original image identity')
+        return []
+    expected_name = next(iter(keys))
+    # Confirm that the current foreground photo is the exact target candidate.
+    def foreground_matches():
+        visible_pack = _build_explicit_story_visible_pack_v1239(page)
+        if not visible_pack:
+            return False
+        return os.path.basename(urlparse(str(visible_pack.get('src') or '').split('?')[0]).path) == expected_name
+
+    if not foreground_matches():
+        return []
+    captures = []
+    diagnostics = {'matched': 0, 'http_other': 0, 'non_image': 0, 'invalid_body': 0, 'body_error': 0}
+    active = True
+    def on_response(response):
+        if not active or len(captures) >= 12:
+            return
+        try:
+            url = str(response.url or '')
+            if (os.path.basename(urlparse(url.split('?')[0]).path) != expected_name or
+                    not _looks_like_real_fb_media_url(url)):
+                return
+            diagnostics['matched'] += 1
+            if int(response.status or 0) != 200:
+                diagnostics['http_other'] += 1
+                logger.info('FB v15.13 exact foreground response status=%s', int(response.status or 0))
+                return
+            ctype = str((response.headers or {}).get('content-type') or '').lower()
+            if not ctype.startswith('image/') or 'svg' in ctype:
+                diagnostics['non_image'] += 1
+                return
+            body = response.body()
+            if not body or len(body) > 25000000 or not _is_valid_fb_still_image_body(
+                    body, media_url=url, content_type=ctype):
+                diagnostics['invalid_body'] += 1
+                return
+            captures.append((url, body))
+        except Exception:
+            diagnostics['body_error'] += 1
+            return
+
+    page.on('response', on_response)
+    cdp_session_v1512 = None
+    try:
+        # v15.12: Facebook can satisfy the image from disk/memory cache, so a
+        # plain reload emits no usable Response. Force a fresh response WITHOUT
+        # rewriting signed CDN URLs or changing the target post identity.
+        try:
+            cdp_session_v1512 = page.context.new_cdp_session(page)
+            cdp_session_v1512.send('Network.enable')
+            cdp_session_v1512.send('Network.setCacheDisabled', {'cacheDisabled': True})
+        except Exception as cache_exc:
+            logger.info('FB v15.12 uncached story reload unavailable: %s',type(cache_exc).__name__)
+        page.reload(wait_until='domcontentloaded', timeout=35000)
+        page.wait_for_timeout(1500)
+        if not foreground_matches():
+            logger.warning('FB v15.11 story recovery rejected changed foreground image')
+            return []
+        if len(captures) == 0:
+            logger.warning('FB v15.13 exact response unavailable: matched=%s, http_other=%s, non_image=%s, invalid_body=%s, body_error=%s',
+                           diagnostics['matched'], diagnostics['http_other'], diagnostics['non_image'], diagnostics['invalid_body'], diagnostics['body_error'])
+            return []
+        # Use the actual browser response bytes; do not fabricate a new source.
+        # Keep only one best validated candidate, avoid duplicate output files.
+        recovery = []
+        for idx,(url,body) in enumerate(sorted(captures, key=lambda x: len(x[1]), reverse=True),1):
+            suffix = _ext_from_url(url,'.jpg')
+            path = os.path.join(TEMP_DIR,f'fb_v1511_exact_response_{idx:02d}{suffix}')
+            with open(path,'wb') as handle:
+                handle.write(body)
+            low, _ = _is_low_resolution_fb_output(path, url)
+            if low:
+                try: os.remove(path)
+                except OSError: pass
+                continue
+            recovery.append({'src': url, 'type':'image', 'temp_path':path,
+                             'persisted_path':path, 'score':9999999})
+            break
+        if recovery:
+            logger.info('FB v15.11 exact-story authenticated response recovered: one verified image')
+        return recovery
+    except Exception as exc:
+        logger.info(f'FB v15.11 exact-story response unavailable: {type(exc).__name__}')
+        return []
+    finally:
+        active = False
+        if cdp_session_v1512 is not None:
+            try: cdp_session_v1512.send('Network.setCacheDisabled', {'cacheDisabled': False})
+            except Exception: pass
+            try: cdp_session_v1512.detach()
+            except Exception: pass
+        try: page.remove_listener('response',on_response)
+        except Exception: pass
 
 # v12.47 strict: do not let a partial RETRY gallery leave old folder contents
 # that look like a successful download.  The original final guard already blocks
@@ -9795,7 +10355,7 @@ def _fb_v143_exact_direct_photo_candidates(page, target_fbid: str) -> list[dict]
 
 
 def _collect_fb_media_playwright(url: str):
-    logger.info("FB v15.4 integrated pipeline active: NO_ACCESS classification + exact-post structured recovery + strict no-false-success")
+    logger.info("FB v15.13 integrated pipeline active: exact Reel player recovery + v15.5 bounded yt-dlp + v15.4 strict guards")
     canonical_owner_v146, canonical_post_id_v146 = _fb_v146_parse_canonical_post_url(url)
     generic_share_token_v147 = _fb_v147_parse_generic_share_url(url)
     try:
@@ -10209,6 +10769,15 @@ def _collect_fb_media_playwright(url: str):
                             )
                             if status_v1249 == "SUCCESS":
                                 return status_v1249, err_v1249
+                            # v15.6: try the verified canonical Reel player in the
+                            # authenticated session before depending on yt-dlp.
+                            if str(exact_target_v1249 or '').isdigit():
+                                status_v156, err_v156 = _fb_v156_try_exact_reel_player(
+                                    context, str(exact_target_v1249), reel_title
+                                )
+                                if status_v156 == "SUCCESS":
+                                    return status_v156, err_v156
+                                logger.info(f"FB v15.6 exact-player recovery: {err_v156}")
                             # Keep v12.44 as a last compatibility fallback, but only for
                             # exact numeric identity. Broad preloaded candidates remain blocked.
                             if str(exact_target_v1249 or '').isdigit():
@@ -11790,19 +12359,39 @@ def _collect_fb_media_playwright(url: str):
                 )
 
             if success_count <= 0:
-                if gallery_target and gallery_target > 1:
+                # v15.11: single visible story photo only. Do not widen this to
+                # galleries, recommendations, albums, or unrelated page images.
+                if explicit_story_single_mode and len(viewer_items) == 1:
+                    try:
+                        response_candidates_v1511 = _fb_v1511_exact_story_response_recovery(
+                            page, viewer_items, referer=resolved
+                        )
+                        if response_candidates_v1511:
+                            single_pack_v1511 = dict(viewer_items[0])
+                            single_pack_v1511['candidates'] = response_candidates_v1511
+                            single_pack_v1511['src'] = response_candidates_v1511[0]['src']
+                            success_count, ordered_output_files = _download_viewer_items(
+                                context, [single_pack_v1511], referer=resolved
+                            )
+                    except Exception as exc:
+                        logger.warning(f'FB v15.11 exact-story recovery rejected: {type(exc).__name__}')
+                if success_count <= 0 and gallery_target and gallery_target > 1:
                     return "RETRY", (
                         "Facebook gallery candidates were collected but all failed "
                         "resolution/download validation; retry fresh context"
                     )
-                if canonical_post_id_v146:
+                if success_count <= 0 and canonical_post_id_v146:
                     return (
                         "RETRY",
                         f"Facebook canonical post {canonical_post_id_v146} exact-scope media "
                         "was detected but could not be downloaded; retry instead of accepting "
                         "background/recommendation media or terminal false FAILED",
                     )
-                return "FAILED", "Facebook Playwright 有抓到媒體 URL，但全部下載失敗"
+                if success_count <= 0:
+                    return "RETRY", (
+                        "Facebook exact post media was visible but all validated transfers failed; "
+                        "keep RETRY because no proof of deletion or missing permissions"
+                    )
 
             # v13.0 Centralized gallery contract.  This preserves the legacy strict
             # behavior, but the decision now lives in one pure/tested contract instead

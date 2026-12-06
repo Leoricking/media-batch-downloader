@@ -5,7 +5,7 @@ import threading
 import time
 
 import queue_manager
-from downloader import instagram, facebook
+from downloader import instagram, facebook, threads
 from utils.logger import get_logger
 
 logger = get_logger("worker")
@@ -239,6 +239,8 @@ def _worker_loop():
                         status, error = instagram.download(url)
                 elif "facebook.com" in url or "fb.watch" in url:
                     status, error = facebook.download(url)
+                elif threads.is_threads_url(url):
+                    status, error = threads.download(url)
                 else:
                     status, error = "FAILED", "不支援的平台"
                     break

@@ -1,9 +1,12 @@
+# v12.13 Selective checkpoint and record management with backups
 # v12.12 NO_ACCESS terminal status + Facebook metadata identity preservation
 # v12.10 Instagram Metadata Identity Fix
 # v12.01 Profile Parent Checkpoint Fix
 # v12.00 Profile Batch Priority Queue
 import os
 import re
+import shutil
+import uuid
 import threading
 import time
 from typing import Optional
@@ -426,6 +429,148 @@ def clear_checkpoint():
                 task["status"] = "PENDING"
                 task["error"] = ""
         _recompute_runtime_counts_locked()
+
+
+
+# v12.13: All record-maintenance operations act only on execution logs.
+_RECORD_FILES = (
+    CHECKPOINT_FILE, FAILED_LOG_FILE, RETRY_NEEDED_FILE, UNAVAILABLE_FILE,
+    os.path.join(DATA_DIR, "failed_history.log"),
+    os.path.join(DATA_DIR, "tasks_snapshot.tsv"),
+)
+
+
+def _record_maintenance_safe_locked():
+    if any(t.get("status") == "DOWNLOADING" for t in _TASKS) or _RUNTIME.get("phase") == "DOWNLOADING":
+        raise RuntimeError("仍有任務正在下載；請等待完成後再操作紀錄")
+
+
+def _backup_record_files_locked(paths):
+    _ensure_dirs()
+    folder = os.path.join(DATA_DIR, "record_backups", time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
+    os.makedirs(folder, exist_ok=False)
+    try:
+        for path in paths:
+            if os.path.isfile(path):
+                shutil.copy2(path, os.path.join(folder, os.path.basename(path)))
+    except Exception:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return folder
+
+
+def _atomic_write_record(path, content):
+    _ensure_dirs()
+    temp = path + "." + uuid.uuid4().hex + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8", newline="") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+
+
+def manage_selected_records(urls: list[str], revalidate: bool = False) -> dict:
+    """Remove exact post checkpoint(s); optionally set corresponding tasks PENDING.
+
+    Identity matching is scoped to Instagram shortcode / Facebook canonical key,
+    leaving every unrelated checkpoint entry and downloaded file untouched.
+    """
+    keys = {_task_identity_key(u) for u in urls if _task_identity_key(u)}
+    with _LOCK:
+        _record_maintenance_safe_locked()
+        if not keys:
+            return {"removed": 0, "queued": 0, "backup": ""}
+        matched = {u for u in _PROCESSED if _task_identity_key(u) in keys}
+        chosen = []
+        seen = set()
+        for raw in urls:
+            key = _task_identity_key(raw)
+            if key in keys and key not in seen:
+                chosen.append(raw)
+                seen.add(key)
+        if not matched and not revalidate:
+            return {"removed": 0, "queued": 0, "backup": ""}
+        backup = _backup_record_files_locked([CHECKPOINT_FILE])
+        old_processed = set(_PROCESSED)
+        old_tasks = [dict(t) for t in _TASKS]
+        try:
+            new_processed = _PROCESSED - matched
+            _atomic_write_record(CHECKPOINT_FILE, "".join(u + "\n" for u in sorted(new_processed)))
+            _PROCESSED.clear()
+            _PROCESSED.update(new_processed)
+            queued = 0
+            for url in chosen:
+                task = _find_task(url)
+                if task is None and revalidate:
+                    task = {"url": url, "account": "", "title": "", "retry": 0,
+                            "created_at": time.time()}
+                    _TASKS.append(task)
+                if task is None:
+                    continue
+                if revalidate:
+                    task.update(status="PENDING", retry=0, error="重新驗證：原始檔案保留", updated_at=time.time())
+                    queued += 1
+                elif task.get("status") == "SUCCESS":
+                    task.update(status="RETRY", error="已移除成功 checkpoint，等待重新驗證", updated_at=time.time())
+            _recompute_runtime_counts_locked()
+            return {"removed": len(matched), "queued": queued, "backup": backup}
+        except Exception:
+            previous = os.path.join(backup, os.path.basename(CHECKPOINT_FILE))
+            if os.path.isfile(previous):
+                shutil.copy2(previous, CHECKPOINT_FILE)
+            _PROCESSED.clear()
+            _PROCESSED.update(old_processed)
+            _TASKS[:] = old_tasks
+            _recompute_runtime_counts_locked()
+            raise
+
+
+def clear_record_history(scope: str) -> dict:
+    """Clear success-only or all execution logs, never downloaded media or profiles.
+
+    Clearing records is not a request to download everything again: existing
+    SUCCESS rows are reclassified as RETRY (not PENDING).
+    """
+    if scope not in {"success", "all"}:
+        raise ValueError("Unsupported record scope")
+    paths = [CHECKPOINT_FILE] if scope == "success" else list(_RECORD_FILES)
+    with _LOCK:
+        _record_maintenance_safe_locked()
+        backup = _backup_record_files_locked(paths)
+        old_processed = set(_PROCESSED)
+        old_tasks = [dict(t) for t in _TASKS]
+        old_events = list(_FAILED_EVENTS)
+        try:
+            for path in paths:
+                _atomic_write_record(path, "")
+            _PROCESSED.clear()
+            for task in _TASKS:
+                if scope == "all" or task.get("status") == "SUCCESS":
+                    if task.get("status") != "PENDING":
+                        task["status"] = "RETRY"
+                    task["error"] = "歷史紀錄已清除，可手動重試"
+                    task["updated_at"] = time.time()
+            if scope == "all":
+                _FAILED_EVENTS.clear()
+            _recompute_runtime_counts_locked()
+            return {"backup": backup, "cleared_files": len(paths)}
+        except Exception:
+            for path in paths:
+                old = os.path.join(backup, os.path.basename(path))
+                if os.path.isfile(old):
+                    shutil.copy2(old, path)
+                elif os.path.isfile(path):
+                    os.remove(path)
+            _PROCESSED.clear()
+            _PROCESSED.update(old_processed)
+            _TASKS[:] = old_tasks
+            _FAILED_EVENTS[:] = old_events
+            _recompute_runtime_counts_locked()
+            raise
 
 
 # Normal GUI import path. Profile expansion uses insert_tasks_after().

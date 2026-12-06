@@ -1,3 +1,6 @@
+# v12.53 Live IG Parser session attachment; UI and downloads unchanged
+# v12.26 IG login-status auto-refresh, structured statuses, no UI layout change
+# v12.25 Selective task revalidation and safe record management
 # v12.24 NO_ACCESS status/filter/copy/summary; preserves all v12.23 UI features
 # v12.23: restore batch-copy context-menu shortcuts
 import json
@@ -162,6 +165,10 @@ class App:
         self._refresh_id = None
         self._blocked_warned = False
         self._login_in_progress = False
+        self._login_status_inflight = False
+        self._ig_login_watch = False
+        self._ig_login_watch_checks = 0
+        self._ig_login_poll_job = None
         self._failed_window = None
         self.ig_login_status_var = tk.StringVar(value="IG：檢查中…")
         self.fb_login_status_var = tk.StringVar(value="FB：檢查中…")
@@ -174,6 +181,7 @@ class App:
         self._tree_context_url_snapshot = ""
         self._tree_context_status_snapshot = ""
         self._tree_context_retry_snapshot = ""
+        self._tree_context_title_snapshot = ""
         self._tree_context_menu = None
         self._tree_sort_col = None
         self._tree_sort_reverse = False
@@ -938,10 +946,22 @@ class App:
             label="複製選取列狀態",
             command=self._copy_context_row,
         )
+        self._tree_context_menu.add_command(
+            label="複製選取列 Post Title",
+            command=self._copy_context_title,
+        )
         self._tree_context_menu.add_separator()
         self._tree_context_menu.add_command(
             label="查看完整連結",
             command=self._show_context_url,
+        )
+        self._tree_context_menu.add_command(
+            label="重新驗證選取任務",
+            command=self._revalidate_selected_tasks,
+        )
+        self._tree_context_menu.add_command(
+            label="移除選取任務的成功紀錄",
+            command=self._forget_selected_processed,
         )
         self._tree_context_menu.add_separator()
         self._tree_context_menu.add_command(
@@ -1009,6 +1029,7 @@ class App:
         self._tree_context_url_snapshot = self._tree_url_by_iid.get(iid, "") or (vals[0] if len(vals) > 0 else "")
         self._tree_context_status_snapshot = vals[3] if len(vals) > 3 else ""
         self._tree_context_retry_snapshot = vals[4] if len(vals) > 4 else ""
+        self._tree_context_title_snapshot = vals[2] if len(vals) > 2 else ""
 
         try:
             self._tree_context_menu.tk_popup(event.x_root, event.y_root)
@@ -1033,6 +1054,14 @@ class App:
         self.root.clipboard_append(text)
         self.root.update_idletasks()
         self.status_var.set(status_message)
+
+    def _copy_context_title(self):
+        """Copy ONLY the right-clicked task title, not the whole filtered list."""
+        title = str(self._tree_context_title_snapshot or "").strip()
+        if title and title.casefold() != "untitled":
+            self._copy_to_clipboard(title, "已複製選取列 Post Title")
+        else:
+            self.status_var.set("此任務尚未取得有效 Post Title")
 
     def _copy_context_url(self):
         """右鍵選單：複製完整 URL。右鍵瞬間已保存快照，不怕表格刷新。"""
@@ -1224,45 +1253,72 @@ class App:
             prefix = "FB"
 
         var.set(f"{prefix}：{message}")
-
         if logged_in:
             label.configure(fg="#2E7D32")
-        elif message in {"檢查中…", "Profile 使用中"}:
+        elif message in {"檢查中…", "驗證中"}:
+            label.configure(fg="#1976D2")
+        elif str(message).startswith("Profile 使用中"):
+            label.configure(fg="#EF6C00")
+        elif message == "Session 已失效" or str(message).startswith("未登入"):
+            label.configure(fg="#C62828")
+        elif str(message).startswith(("CDP 連線失敗", "瀏覽器啟動失敗", "Cookie 讀取失敗", "網路驗證失敗")):
             label.configure(fg="#EF6C00")
         else:
-            label.configure(fg="#C62828")
+            label.configure(fg="#757575")
 
-    def _refresh_login_status_async(self):
-        self._apply_login_status("ig", False, "檢查中…")
-        self._apply_login_status("fb", False, "檢查中…")
+    def _schedule_ig_login_recheck(self):
+        # Poll only during the explicit IG Parser login workflow. An occupied
+        # profile without an attached CDP session must NOT create a permanent
+        # timer loop; the manual Refresh button remains available.
+        if self._ig_login_poll_job is not None:
+            return
+        try:
+            self._ig_login_poll_job = self.root.after(30000 if getattr(self, "_ig_login_profile_busy", False) else 4000, self._ig_login_recheck)
+        except (RuntimeError, tk.TclError):
+            self._ig_login_poll_job = None
+
+    def _ig_login_recheck(self):
+        self._ig_login_poll_job = None
+        self._ig_login_watch_checks += 1
+        if self._ig_login_watch_checks >= 12:
+            self._ig_login_watch = False
+            return
+        self._refresh_login_status_async(ig_only=True)
+
+    def _refresh_login_status_async(self, ig_only=False):
+        if self._login_status_inflight:
+            return
+        self._login_status_inflight = True
+        self._apply_login_status("ig", False, "驗證中")
+        if not ig_only:
+            self._apply_login_status("fb", False, "檢查中…")
 
         def check():
             try:
                 ig_ok, ig_message = instagram.get_login_status()
             except Exception:
                 ig_ok, ig_message = False, "狀態無法確認"
+            fb_ok, fb_message = False, ""
+            if not ig_only:
+                try:
+                    fb_ok, fb_message = facebook.get_login_status()
+                except Exception:
+                    fb_ok, fb_message = False, "狀態無法確認"
 
+            def apply_result():
+                self._login_status_inflight = False
+                self._ig_login_profile_busy = str(ig_message).startswith("Profile 使用中")
+                self._apply_login_status("ig", bool(ig_ok), str(ig_message))
+                if not ig_only:
+                    self._apply_login_status("fb", bool(fb_ok), str(fb_message))
+                if bool(ig_ok):
+                    self._ig_login_watch = False
+                if self._ig_login_watch:
+                    self._schedule_ig_login_recheck()
             try:
-                fb_ok, fb_message = facebook.get_login_status()
-            except Exception:
-                fb_ok, fb_message = False, "狀態無法確認"
-
-            self.root.after(
-                0,
-                lambda: self._apply_login_status(
-                    "ig",
-                    bool(ig_ok),
-                    str(ig_message),
-                ),
-            )
-            self.root.after(
-                0,
-                lambda: self._apply_login_status(
-                    "fb",
-                    bool(fb_ok),
-                    str(fb_message),
-                ),
-            )
+                self.root.after(0, apply_result)
+            except (RuntimeError, tk.TclError):
+                self._login_status_inflight = False
 
         threading.Thread(target=check, daemon=True).start()
 
@@ -1284,6 +1340,8 @@ class App:
                 parent=self.root,
             )
             self.status_var.set(f"已開啟 IG_Parser 專用 Profile：{profile_root}")
+            self._ig_login_watch = True
+            self._ig_login_watch_checks = 0
             self.root.after(1500, self._refresh_login_status_async)
         except Exception as e:
             messagebox.showerror(
@@ -1487,26 +1545,106 @@ class App:
         self.text_input.insert("1.0", _PLACEHOLDER)
         self.text_input.config(fg="#999999")
 
-    def _clear_processed_log(self):
-        count = queue_manager.get_processed_count()
-        if count <= 0:
-            messagebox.showinfo("提示", "processed_links.log 目前是空的。", parent=self.root)
-            return
+    def _selected_record_urls(self):
+        """Right-click snapshot survives GUI refresh before menu selection."""
+        url = self._tree_context_url_snapshot or ""
+        if not url:
+            iid = self._get_selected_tree_iid()
+            url = self._tree_url_by_iid.get(iid, "") if iid else ""
+        return [url] if url else []
 
+    def _record_action_safe(self):
+        snapshot = queue_manager.get_snapshot()
+        runtime = queue_manager.get_runtime()
+        if any(t.get("status") == "DOWNLOADING" for t in snapshot) or runtime.get("phase") == "DOWNLOADING":
+            messagebox.showwarning("請等待任務完成", "目前仍有下載中的任務，請在完成後再操作紀錄。", parent=self.root)
+            return False
+        return True
+
+    def _forget_selected_processed(self):
+        if not self._record_action_safe():
+            return
+        urls = self._selected_record_urls()
+        if not urls:
+            messagebox.showwarning("未選取任務", "請先在任務列表右鍵選取 URL。", parent=self.root)
+            return
+        if not messagebox.askyesno("移除成功紀錄", "只移除選取貼文的成功紀錄？\n其他歷史紀錄與下載檔案全部保留。", parent=self.root):
+            return
+        try:
+            result = queue_manager.manage_selected_records(urls, revalidate=False)
+        except Exception as exc:
+            messagebox.showerror("操作失敗", str(exc), parent=self.root)
+            return
+        self.status_var.set(f"已移除 {result['removed']} 筆成功紀錄。備份：{result['backup']}")
+        self._schedule_refresh(0)
+
+    def _revalidate_selected_tasks(self):
+        if not self._record_action_safe():
+            return
+        urls = self._selected_record_urls()
+        if not urls:
+            messagebox.showwarning("未選取任務", "請先在任務列表右鍵選取 URL。", parent=self.root)
+            return
         if not messagebox.askyesno(
-            "確認清除",
-            f"確定要清除已下載紀錄嗎？\n\n目前共有 {count} 筆已下載 checkpoint。\n清除後，先前被略過的連結可重新加入下載。",
+            "重新驗證", "重新下載選取的貼文並進行原有完整性檢查？\n"
+            "既有下載檔案不會由紀錄管理功能刪除；下載器仍使用既有輸出規則。",
             parent=self.root,
         ):
             return
+        try:
+            result = queue_manager.manage_selected_records(urls, revalidate=True)
+        except Exception as exc:
+            messagebox.showerror("操作失敗", str(exc), parent=self.root)
+            return
+        self._completion_notified = False
+        self._last_completion_signature = ""
+        self.status_var.set(f"已排入 {result['queued']} 筆重新驗證。備份：{result['backup']}")
+        if worker.is_stopped():
+            worker.start()
+        self._schedule_refresh(0)
 
-        queue_manager.clear_checkpoint()
-        self.status_var.set("已清除 processed_links.log，之後可重新加入先前被略過的連結。")
-        messagebox.showinfo(
-            "完成",
-            "已清除 processed_links.log。\n先前被略過的連結，現在可以重新加入下載。",
+    def _clear_processed_log(self):
+        if not self._record_action_safe():
+            return
+        choice = simpledialog.askstring(
+            "紀錄管理",
+            "請輸入操作代碼：\n"
+            "1 = 移除選取任務的成功紀錄\n"
+            "2 = 清除全部成功紀錄\n"
+            "3 = 清除全部執行紀錄\n\n"
+            "操作前會備份紀錄，下載檔案、登入 Profile 與設定全部保留。",
             parent=self.root,
         )
+        if choice is None:
+            return
+        choice = choice.strip()
+        if choice == "1":
+            self._forget_selected_processed()
+            return
+        if choice not in {"2", "3"}:
+            messagebox.showwarning("操作取消", "請輸入 1、2 或 3。", parent=self.root)
+            return
+        scope = "success" if choice == "2" else "all"
+        description = "全部成功紀錄" if scope == "success" else "全部執行紀錄"
+        if not messagebox.askyesno(
+            "確認清除", f"確定清除{description}？\n"
+            "清除前會備份紀錄；下載檔案、登入 Profile、Cookies、設定不受影響。",
+            parent=self.root,
+        ):
+            return
+        if scope == "all":
+            verify = simpledialog.askstring("二次確認", "輸入 CLEAR 確認清除全部執行紀錄：", parent=self.root)
+            if verify != "CLEAR":
+                return
+        try:
+            result = queue_manager.clear_record_history(scope)
+        except Exception as exc:
+            messagebox.showerror("清除失敗", str(exc), parent=self.root)
+            return
+        self._completion_notified = False
+        self._last_completion_signature = ""
+        self.status_var.set(f"已清除{description}；備份位置：{result['backup']}")
+        self._schedule_refresh(0)
 
     def _import_txt(self):
         path = filedialog.askopenfilename(

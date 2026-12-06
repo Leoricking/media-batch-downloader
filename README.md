@@ -1,8 +1,8 @@
 # 🚀 Media Batch Downloader
 
-> Current documented combination: GUI v12.24 + queue_manager v12.12 + Instagram v12.49 + Facebook v15.10（以實際安裝檔案為準；真實網站端到端驗收尚未全部完成）
+> 目前文件對應：Instagram v12.69、Facebook v15.13、GUI／Queue Manager／Worker 以本機實際版本為準；Threads 需安裝相依套件。**部分 Instagram Reel 尚未通過真實端到端下載驗收。**
 
-Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與批次下載的 Windows 桌面工具。
+Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與批次下載的 Windows 桌面工具，另整合 Threads 公開影片下載功能（依本機實際安裝狀態）。
 
 核心原則：
 
@@ -16,11 +16,12 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 
 | 元件 | 版本 | 重點 |
 |---|---:|---|
-| `downloader_GUI/main.py` | v12.24 | GUI、NO_ACCESS、篩選、右鍵複製、快捷開檔 |
-| `downloader_GUI/queue_manager.py` | v12.12 | NO_ACCESS 狀態、任務紀錄、checkpoint、失敗分類 |
-| `downloader_GUI/downloader/instagram.py` | v12.49 | 原貼文圖片身分、最佳可取得尺寸例外（嚴格限定）、完整 Carousel 驗證、登入來源恢復 |
-| `downloader_GUI/downloader/facebook.py` | v15.10 | canonical Reel yt-dlp 第一順位、v15.9 Network 診斷、NO_ACCESS、exact-post/FBID 與影片完整性檢查 |
-| `downloader_GUI/worker.py` | 現行穩定版 | 任務重試、冷卻、IG profile batch |
+| `downloader_GUI/main.py` | 本機現行版 | GUI、NO_ACCESS、狀態篩選、右鍵複製、單筆紀錄管理（以程式實際功能為準） |
+| `downloader_GUI/queue_manager.py` | 本機現行版 | 任務紀錄、checkpoint、單筆成功紀錄管理及失敗分類 |
+| `downloader_GUI/downloader/instagram.py` | v12.69 | Reel 假性 MISSING 修正；保留 v12.68 Byte Range／fMP4 重建、原貼文身分及 Carousel 完整性驗證 |
+| `downloader_GUI/downloader/facebook.py` | v15.13 | exact Reel／Post 身分保護、CDN 回應診斷、Gallery 完整性驗證與受眾權限分類 |
+| `downloader_GUI/downloader/threads.py` | v1.0.2（以本機檔案為準） | Threads 公開影片下載路由；依賴相關 yt-dlp 擴充 |
+| `downloader_GUI/worker.py` | 本機現行版 | IG／FB／Threads 路由、任務重試及冷卻 |
 
 ---
 
@@ -49,6 +50,10 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 - v12.44–v12.47：已登入結構化 Refresh、失敗單張 Recovery、可視圖片與目標貼文 Response 恢復；未能提供有效高解析度時不得假成功。
 - v12.48：保留 Instagram 簽章 CDN URL 的原始編碼，不自行生成假設性的高解析度 URL。
 - v12.49：當權威結構化資料證明最後一張原生圖只有 320×240 時，採用極窄的最佳可取得尺寸例外；非一般性縮圖放行。
+- v12.58：Reel 若只取得 JPG 封面，不得視為影片下載成功。
+- v12.60–v12.65：加入 Fetch MP4、來源關聯、影格驗證與 MP4 Box／fMP4 分類；這些為診斷和候選驗證機制，不代表所有 Reel 已成功下載。
+- v12.66–v12.68：加入 fMP4 分段、SIDX 與簽章 Byte Range 重建的嚴格驗證；來源、範圍或內容無法可靠對應時維持 `RETRY`。
+- v12.69：修正匿名 Prefetch 將不可用頁面快取為 `MISSING` 並阻止正式下載的問題；未驗證結果使用 `IG_PREFETCH_UNVERIFIED`，由正式下載流程繼續判定。
 
 ## Facebook
 
@@ -66,6 +71,17 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 - Reel 保留 video integrity gate，不會把封面圖當影片成功。
 - v15.6–v15.9：目標 Reel 可視播放器、播放狀態、Request / Response 分類與分段流媒體診斷。
 - v15.10：在有已確認 numeric Reel ID 時，yt-dlp fallback 優先使用 `https://www.facebook.com/reel/<ID>`；仍要求身分及獨立完整影片驗證。
+- v15.11–v15.13：單張 Story Response recovery、CDN 快取診斷與候選失敗原因記錄；來源／大小／身分驗證不放寬。
+- 實測參考：`https://www.facebook.com/share/18RPdnbB5e/` 的 43 張圖片，以及 `https://www.facebook.com/share/p/1CL5rhrkPa/` 的單張圖片，先前本機 Log 顯示 `SUCCESS`，應保留為回歸案例；並不代表目前所有 FB 貼文都成功。
+
+---
+
+## Threads（實驗性整合）
+
+- `downloader_GUI/downloader/threads.py` 與 `worker.py` 的 Threads URL 路由屬於目前整合內容。
+- 目前以可公開存取的影片為主要支援範圍；圖片及受登入／地區限制內容不可視為已驗證可下載。
+- 使用前請確認 `yt-dlp` 及專案指定的 Threads 擴充套件已安裝，並使用本機實際可用的安裝腳本。
+- 根目錄和 `downloader_GUI/` 若都存在 `install_threads.py`，先確認正式版本；不要不經檢查一次提交兩份。
 
 ---
 
@@ -228,7 +244,8 @@ media-batch-downloader/
 │  ├─ downloader/
 │  │  ├─ instagram.py
 │  │  ├─ facebook.py
-│  │  └─ fb_contracts.py
+│  │  ├─ fb_contracts.py
+│  │  └─ threads.py
 │  ├─ data/
 │  │  ├─ chrome_ig_parser/
 │  │  ├─ playwright_fb_profile/
@@ -591,6 +608,28 @@ python .\main.py
 
 # 版本紀錄
 
+## 2026-12-06 版本文件更新（IG v12.69 / FB v15.13）
+
+### Instagram v12.69 — Prefetch 假性 MISSING
+
+- 重現網址：`https://www.instagram.com/reels/DgkcdPGyNUO/`，內部可正規化成 `/reel/DgkcdPGyNUO/`。
+- 舊流程：匿名 Headless Prefetch 偵測到不可用畫面，即寫入 `MISSING` 快取，後續正式下載尚未驗證便直接結束。
+- 新流程：此類 Prefetch 結果改為 `IG_PREFETCH_UNVERIFIED`，清除舊快取，交由正式下載程序判斷；有充分證據時仍可回報真正的 `MISSING`。
+- 先前已執行的離線測試：`py_compile`、Prefetch 假性 MISSING、Byte Range 8 組與 fMP4 重建 7 組；**未完成該 Reel 的 Windows 登入環境真實下載驗收**。
+
+### Instagram Reel／CDP 尚待驗收
+
+- Palau 長格式 Reel 曾出現 `Fetch MP4` 可捕捉，但影片來源身分或 fMP4 分段不足以重建的 `RETRY`；不能將封面 JPG 當作成功。
+- IG Parser Chrome 的 CDP 附加曾持續逾時；v12.69 未宣稱修復 CDP 連線。
+- 只有目標 Reel 完整且可播放、來源正確、檔案驗證通過，才能標記 `SUCCESS`。
+
+### Facebook v15.13 與 Threads
+
+- 保留 FB v15.13 的來源身分、Gallery 張數與圖片／影片完整性驗證，不因 IG 修改而更動。
+- Threads 公開影片路由已整合；擴充套件與現場下載仍以使用者環境驗收為準。
+
+---
+
 ## 2026-11 Documented Update（下載器 v12.49 / v15.10）
 
 ### Instagram v12.49
@@ -687,15 +726,12 @@ python .\main.py
 
 ---
 
-# Git 建議
+# Git Commit / Push（保護現有功能）
 
-```powershell
-git status
-git add -- README.md
-git diff --cached --check
-git commit -m "docs: update README for IG v12.49 and FB v15.10"
-git pull --rebase origin main
-git push origin main
-```
+- **先下載本次更新後的完整 `README.md` 到 repository 根目錄**。不可將只有幾十行的 `README_UPDATE.md` 覆蓋正式 README。
+- 建議使用同時提供的 `Commit_Push_Media_Batch_Downloader.ps1`；僅提交指定 README 與正式程式碼檔，不會自動 `git add .`。
+- `README_v12.69_update_backup.md`、`*.bak`、Parser Chrome Profile、Cookie、下載媒體與尚未審查的兩份 `install_threads.py`／`tests/` 均不自動提交。
+- 腳本包含 Python 語法編譯、`git diff --check`、遠端 `fetch`／非快轉檢查；檢查失敗就停止，不強制推送。
+- 語法測試並非真實 IG／FB 下載驗收，對應真實案例仍應另外執行回歸。
 
-上述指令只 Stage `README.md`，不包含未追蹤 JPG；如果 `git pull --rebase` 發生衝突，先解決衝突再 Push，請勿強制推送。也不要在包含 Parser Chrome Profile 的專案目錄執行 `git clean -xfd`。
+---

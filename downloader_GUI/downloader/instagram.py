@@ -1,3 +1,11 @@
+# v12.54 Integrated exact missing confirmation; preserve v12.53 CDP login and v12.52 carousel isolation
+# v12.53 Live IG Parser CDP status + multi-account support (download pipeline unchanged)
+# v12.52 Exact Structured Carousel Output Isolation + Login Status v12.51
+# Count only verified carousel output slots; discard competing extension/preview artifacts
+# after all structured children have passed their existing media and geometry gates.
+# Preserve v12.51 Profile login-state detection and all downloaded media validation.
+# v12.51 Dedicated IG Parser Login Status Verification + Profile Lock Classification
+# v12.50 Browser-Runtime Missing Verification Recovery (fallback to installed Chrome)
 # v12.49 Authenticated Source-Native Small Carousel Image Acceptance
 # When Instagram's original exact-child metadata and ALL explicit alternatives prove
 # the largest available frame is 320x240, accept the actual byte-identical native
@@ -75,6 +83,7 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse, unquote, parse_qs, parse_qsl, urlencode, urlunparse
 
 import instaloader
@@ -1834,8 +1843,8 @@ def prefetch_post_info(url: str) -> tuple[str, str, str]:
     browser = None
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
+            browser = _ig_v1250_launch_headless_browser(
+                p,
                 args=["--disable-blink-features=AutomationControlled", "--disable-infobars"],
             )
             context = browser.new_context(
@@ -1866,11 +1875,17 @@ def prefetch_post_info(url: str) -> tuple[str, str, str]:
                 logger.info(f"IG info prefetch goto timeout, use current page: {shortcode}")
             page.wait_for_timeout(1800)
             if _is_missing_ig_page(page):
-                _remember_prefetched_missing(url)
+                # v12.69: This isolated headless prefetch cannot establish that
+                # a Reel is gone. Instagram may render an unavailable shell
+                # when the authenticated IG Parser session is not attached.
+                # Never cache terminal MISSING here; let download() perform
+                # the existing authenticated/visible-page verification.
+                _clear_prefetched_missing(url)
                 logger.info(
-                    f"IG v12.37 prefetch canonical missing cached: target={shortcode}"
+                    f"IG v12.69 prefetch unavailable UI is inconclusive; "
+                    f"defer to download verification: target={shortcode}"
                 )
-                return "", "", "MISSING"
+                return "", "", "IG_PREFETCH_UNVERIFIED"
             if _is_generic_ig_page(page) or _is_ig_audience_restricted_page(page):
                 return "", "", "需要 IG Parser Profile"
 
@@ -2019,6 +2034,44 @@ def _get_ig_full_caption_title(page, fallback_shortcode: str = "") -> str:
         return clean
 
     return _get_ig_title(page, fallback_shortcode=fallback_shortcode)
+
+
+
+def _ig_v1250_launch_headless_browser(playwright, *, args):
+    """Use installed Chrome only when Playwright's bundled Chromium is missing.
+
+    This repairs missing-page verification, not content access. It must not
+    classify yt-dlp empty media as MISSING. Do not alter persistent profiles.
+    """
+    try:
+        return playwright.chromium.launch(headless=True, args=args)
+    except Exception as exc:
+        message = str(exc).lower()
+        bundled_missing = (
+            ("executable doesn't exist" in message or "executable does not exist" in message)
+            and ("ms-playwright" in message or "chrome-headless-shell" in message
+                 or "chromium_headless_shell" in message)
+        )
+        if not bundled_missing:
+            raise
+        logger.warning(
+            "IG v12.50 bundled Playwright Chromium missing; "
+            "attempt installed Chrome channel for real page verification"
+        )
+        try:
+            return playwright.chromium.launch(channel="chrome", headless=True, args=args)
+        except Exception as chrome_exc:
+            logger.error(
+                "IG v12.50 browser verification unavailable: bundled Chromium missing "
+                "and Chrome channel failed (%s). Install with: python -m playwright install chromium",
+                type(chrome_exc).__name__,
+            )
+            raise RuntimeError(
+                "IG_BROWSER_RUNTIME_UNAVAILABLE: Playwright Chromium is not installed "
+                "and installed Chrome fallback cannot start; "
+                "run python -m playwright install chromium. "
+                "Cannot classify this post as MISSING without browser evidence."
+            ) from chrome_exc
 
 def _is_missing_ig_page(page) -> bool:
     """
@@ -3715,6 +3768,10 @@ def open_ig_parser_profile(start_url: str = "https://www.instagram.com/") -> str
         f"--profile-directory={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        # Chrome chooses a random local port; only this dedicated IG Parser
+        # profile permits read-only status attachment by the downloader.
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
         "--new-window",
         start_url or "https://www.instagram.com/",
     ]
@@ -6114,6 +6171,80 @@ def _ig_v1246_browser_native_exact_image(context, item: dict, candidate_urls: li
                 pass
     return False, 'browser-native source unavailable: ' + ', '.join(failures[:3])
 
+def _ig_v1252_exact_slot_files(root: str, slide: int) -> list[str]:
+    """Return files belonging to ig_<slide>, not prefix collisions like ig_1 / ig_10."""
+    if slide < 1 or not os.path.isdir(root):
+        return []
+    prefix = f"ig_{slide}."
+    result = []
+    for name in os.listdir(root):
+        candidate = os.path.join(root, name)
+        if (os.path.isfile(candidate) and name.lower().startswith(prefix)
+                and os.path.splitext(name)[1].lower() in _MEDIA_EXTS):
+            result.append(candidate)
+    return sorted(result, key=_natural_media_sort_key)
+
+
+def _ig_v1252_isolate_verified_slots(root: str, items: list[dict], shortcode: str) -> tuple[bool, str]:
+    """After per-child validation, retain exactly one verified file per structured child.
+
+    Never invent missing slides or promote a preview. Every selected file must
+    pass the unchanged image/video type and geometry checks for its own exact
+    structured item. Other temporary media is left untouched on failure.
+    """
+    if not items or any(item.get("_target_shortcode") != shortcode for item in items):
+        return False, "unverified structured carousel owner"
+    keep = set()
+    extras = []
+    for index, source in enumerate(items, 1):
+        candidates = _ig_v1252_exact_slot_files(root, index)
+        if not candidates:
+            return False, f"missing output for verified slot {index}"
+        # A slot may leave multiple extension variants. Prefer a file that is
+        # actually valid for the verified structured child, not last-in-list.
+        matched = []
+        for path in candidates:
+            item = dict(source)
+            item["_v1249_last_child_after_valid_siblings"] = bool(
+                index == len(items) and index >= 2
+                and source.get("from") == "authenticated-structured-json"
+                and int(source.get("_carousel_slide_index") or 0) == index
+            )
+            type_ok, _ = _validate_downloaded_media_type(path, item)
+            geometry_ok, _ = _validate_downloaded_media_geometry(path, item)
+            if type_ok and geometry_ok:
+                matched.append(path)
+        if len(matched) != 1:
+            return False, f"slot {index}: expected one valid output, found {len(matched)}"
+        selected = os.path.normcase(os.path.abspath(matched[0]))
+        keep.add(selected)
+        extras.extend(path for path in candidates if os.path.normcase(os.path.abspath(path)) != selected)
+
+    # Unknown media is never accepted as an additional slide. Isolate only
+    # after all expected output slots independently proved valid.
+    all_media = _list_media_files(root)
+    extras = list(dict.fromkeys(extras + [
+        path for path in all_media
+        if os.path.normcase(os.path.abspath(path)) not in keep
+    ]))
+    for path in extras:
+        try:
+            os.remove(path)
+        except OSError as exc:
+            return False, f"cannot clear non-authoritative temporary media: {type(exc).__name__}"
+    remaining = _list_media_files(root)
+    if len(remaining) != len(items) or {
+        os.path.normcase(os.path.abspath(path)) for path in remaining
+    } != keep:
+        return False, "temporary media isolation did not produce exact verified slots"
+    if extras:
+        logger.info(
+            f"IG v12.52 exact carousel isolation: target={shortcode}, "
+            f"verified={len(items)}, removed_extra={len(extras)}"
+        )
+    return True, "verified one output per structured slide"
+
+
 def _download_filtered_items_from_context(context, filtered, harvested_media, title: str, shortcode: str, referer: str, refresh_failed_image=None):
     """Write only media explicitly owned by the current shortcode.
 
@@ -6123,6 +6254,26 @@ def _download_filtered_items_from_context(context, filtered, harvested_media, ti
     """
     if not filtered:
         return "FAILED", "IG 沒有可下載的目標媒體"
+
+    # v12.58: the URL is a Reel, so a valid *image* from the exact same
+    # Instagram page is still only a poster, not a successful video download.
+    # Validate the task's expected media type independently of the candidate's
+    # self-declared type, before any cached JPEG may be written or moved.
+    required_reel_video = _is_ig_reel_url(referer)
+    if required_reel_video:
+        if len(filtered) != 1 or any(
+            str((item or {}).get("type") or "").lower() != "video"
+            for item in filtered
+        ):
+            logger.warning(
+                "IG v12.58 Reel poster rejected: target=%s, candidates=%d, types=%s",
+                shortcode, len(filtered),
+                [str((item or {}).get("type") or "unknown") for item in filtered],
+            )
+            return "RETRY", (
+                "IG Reel 頁面只取得圖片/封面，沒有可驗證的影片；"
+                "不允許將 JPG 當成 Reel 下載成功"
+            )
 
     for item in filtered:
         owner = item.get("_target_shortcode")
@@ -6225,11 +6376,9 @@ def _download_filtered_items_from_context(context, filtered, harvested_media, ti
                     else:
                         _download_with_playwright_request(context, media_url, dst, referer=referer)
 
-                actual_candidates = [
-                    path for path in _list_media_files(TEMP_DIR)
-                    if os.path.basename(path).startswith(f"ig_{i}")
-                ]
-                actual_path = actual_candidates[-1] if actual_candidates else dst
+                # Verify the file written by THIS candidate, never another
+                # slide, alternate extension, or leftover headless preview.
+                actual_path = dst
 
                 type_ok, type_reason = _validate_downloaded_media_type(actual_path, attempt_item)
                 if not type_ok:
@@ -6248,12 +6397,11 @@ def _download_filtered_items_from_context(context, filtered, harvested_media, ti
                 break
 
             except Exception as exc:
-                for path in list(_list_media_files(TEMP_DIR)):
-                    if os.path.basename(path).startswith(f"ig_{i}"):
-                        try:
-                            os.remove(path)
-                        except Exception:
-                            pass
+                for path in _ig_v1252_exact_slot_files(TEMP_DIR, i):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
 
                 candidate_errors.append(str(exc))
 
@@ -6332,6 +6480,19 @@ def _download_filtered_items_from_context(context, filtered, harvested_media, ti
             "retry with a fresh authenticated context"
         )
 
+    # Only the authenticated complete structured gallery may normalize
+    # temporary previews left by earlier download/preview paths. Visual-only
+    # fallback retains its existing strict global media count gate.
+    if (success_count == len(filtered)
+            and all(item.get("from") == "authenticated-structured-json"
+                    and item.get("_target_shortcode") == shortcode
+                    for item in filtered)):
+        isolated_ok, isolated_reason = _ig_v1252_isolate_verified_slots(
+            TEMP_DIR, filtered, shortcode
+        )
+        if not isolated_ok:
+            return "RETRY", f"IG v12.52 carousel output verification failed: {isolated_reason}"
+
     temp_files_after_capture = _list_media_files(TEMP_DIR)
     # v12.43: A shared URL carrying ?img_index=N still downloads the full
     # carousel, but the requested Nth slide must be present in the authoritative
@@ -6352,6 +6513,21 @@ def _download_filtered_items_from_context(context, filtered, harvested_media, ti
             f"written={success_count}, temp_files={len(temp_files_after_capture)}; "
             "exact media list is proven, retry missing transport instead of false BLOCKED"
         )
+
+    # v12.58: the final output gate must check the real file bytes as VIDEO,
+    # not just accept a file because it passed its own image quality checks.
+    # No changes to /p/ galleries, including mixed image/video carousels.
+    if required_reel_video:
+        if len(temp_files_after_capture) != 1:
+            return "RETRY", "IG Reel 輸出不只一個媒體，無法證明是目標影片"
+        video_ok, video_reason = _validate_downloaded_media_type(
+            temp_files_after_capture[0], {"type": "video"}
+        )
+        if not video_ok:
+            logger.warning("IG v12.58 Reel output refused: %s", video_reason)
+            return "RETRY", (
+                "IG Reel 輸出不是完整 MP4 影片；拒絕假成功：" + str(video_reason)
+            )
 
     logger.info(
         f"IG Playwright 已成功寫入 {success_count} 個媒體；"
@@ -9048,6 +9224,18 @@ def _collect_ig_media_playwright_persistent_impl(
                             "authenticated browser profile."
                         )
             else:
+                # v12.54: after both exact media sources returned zero, inspect
+                # the authenticated target page again. A 404/410 or the existing
+                # explicit missing-page UI is proof; GraphQL/yt-dlp empty data is not.
+                # Do not transform login/consent/error/network failures to MISSING.
+                if _is_missing_ig_page(page):
+                    return _classify_persistent_missing_v1234(
+                        shortcode, nav_response_v1234, headless_mode=headless_mode
+                    )
+                if (_ig_main_response_status_v1234(nav_response_v1234) in {404, 410}
+                        and _is_target_shortcode_context(page, shortcode)):
+                    logger.info(f"IG v12.54 exact target confirmed missing by HTTP: {shortcode}")
+                    return "MISSING", f"Instagram HTTP {_ig_main_response_status_v1234(nav_response_v1234)}: {shortcode}"
                 if getattr(_DOWNLOAD_CONTEXT, "carousel_partial_evidence", False):
                     count = int(getattr(_DOWNLOAD_CONTEXT, "carousel_required_count", 0) or 0)
                     return "RETRY", (
@@ -9867,8 +10055,8 @@ def _collect_ig_media_playwright(url: str):
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                headless=True,
+            browser = _ig_v1250_launch_headless_browser(
+                p,
                 args=[
                     "--disable-blink-features=AutomationControlled",
                     "--disable-infobars",
@@ -10240,75 +10428,1584 @@ def _collect_ig_media_playwright(url: str):
             pass
 
 
+def _ig_v1251_status_launch_error(message: str) -> str:
+    """Classify browser and network failures without changing download semantics."""
+    msg = str(message or "").lower()
+    if any(key in msg for key in (
+        "user data directory is already in use", "process singleton",
+        "processsingleton", "profile is in use", "profile is already in use",
+        "profile appears to be in use", "winerror 32", "exitcode=21",
+        "exit code: 21",
+    )):
+        return "Profile 使用中"
+    if any(key in msg for key in (
+        "executable doesn't exist", "browser executable", "failed to launch",
+        "browser closed", "target page, context or browser has been closed",
+        "chrome not found", "chromium not found", "no such file or directory",
+    )):
+        return "瀏覽器啟動失敗"
+    if any(key in msg for key in (
+        "timeout", "timed out", "net::err_timed_out",
+    )):
+        return "驗證逾時"
+    if any(key in msg for key in (
+        "net::err_", "certificate", "connection refused", "name not resolved",
+        "network changed", "http 429", "http 503",
+    )):
+        return "網路驗證失敗"
+    return "驗證例外（原因未分類）"
+
+
+def _ig_v1251_session_cookie_evidence(cookies: list[dict], now: float | None = None) -> bool:
+    """Require nonempty, unexpired session values from the IG domain."""
+    moment = time.time() if now is None else now
+    names = set()
+    for cookie in cookies or []:
+        domain = str(cookie.get("domain") or "").lower().lstrip(".")
+        if domain != "instagram.com" and not domain.endswith(".instagram.com"):
+            continue
+        name = str(cookie.get("name") or "")
+        value = str(cookie.get("value") or "")
+        if not value:
+            continue
+        try:
+            expiry = float(cookie.get("expires", -1))
+        except (TypeError, ValueError):
+            expiry = -1
+        if expiry > 0 and expiry <= moment:
+            continue
+        names.add(name)
+    return {"sessionid", "ds_user_id"}.issubset(names)
+
+
+def _ig_v1253_live_debug_port(user_data_dir: str) -> int | None:
+    """Read Chrome's own ephemeral DevTools port from the dedicated profile.
+
+    The port file is written by Chrome when IG Parser is started with its own
+    remote debugging port. Never scan ports or attach to the user's daily Chrome.
+    """
+    try:
+        port_file = os.path.join(user_data_dir, "DevToolsActivePort")
+        if not os.path.isfile(port_file):
+            return None
+        lines = Path(port_file).read_text(encoding="ascii").splitlines()
+        port = int(lines[0].strip())
+        return port if 1024 <= port <= 65535 and len(lines) >= 2 and lines[1].startswith("/devtools/browser/") else None
+    except (OSError, ValueError, IndexError, UnicodeError):
+        return None
+
+
+
+# v12.62: A DevToolsActivePort file can outlive the Chrome process. Check the
+# exact browser endpoint before attaching; never connect to an unrelated app
+# that later reuses the same localhost port.
+def _ig_v1262_check_cdp_endpoint(user_data_dir: str) -> tuple[int | None, str]:
+    port = _ig_v1253_live_debug_port(user_data_dir)
+    if port is None:
+        return None, "CDP 未啟用（無有效 DevToolsActivePort）"
+    try:
+        import urllib.request
+        import urllib.error
+        from urllib.parse import urlparse
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/json/version", timeout=1.5
+        ) as response:
+            if response.status != 200:
+                return None, f"CDP 端點異常（HTTP {response.status}）"
+            payload = json.loads(response.read(16384).decode("utf-8"))
+        browser_name = str(payload.get("Browser") or "").lower()
+        debugger = str(payload.get("webSocketDebuggerUrl") or "")
+        ws = urlparse(debugger)
+        if not ("chrome" in browser_name or "chromium" in browser_name):
+            return None, "CDP 端點不符（非 Chrome）"
+        if (ws.scheme != "ws" or ws.hostname not in {"127.0.0.1", "localhost"}
+                or ws.port != port or not ws.path.startswith("/devtools/browser/")):
+            return None, "CDP 端點不符（Browser WebSocket）"
+        return port, "已連線"
+    except (TimeoutError,) as exc:
+        return None, "CDP 連線逾時"
+    except Exception as exc:
+        import urllib.error
+        if isinstance(exc, urllib.error.URLError):
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, (TimeoutError,)) or "timed out" in str(reason).lower():
+                return None, "CDP 連線逾時"
+            if isinstance(reason, ConnectionRefusedError) or "refused" in str(reason).lower():
+                return None, "CDP 連線失敗（連線遭拒）"
+            return None, "CDP 連線失敗（本機端點無法存取）"
+        if isinstance(exc, (ConnectionRefusedError, ConnectionError)):
+            return None, "CDP 連線失敗（連線遭拒）"
+        if isinstance(exc, (ValueError, json.JSONDecodeError, UnicodeError, KeyError)):
+            return None, "CDP 端點回應無效"
+        return None, f"CDP 檢查例外（{type(exc).__name__}）"
+
+
+_IG_V1262_LAST_CDP_DIAGNOSTIC = None
+
+
+def _ig_v1262_report_cdp_diagnostic(reason: str) -> None:
+    """Log one sanitized diagnostic per distinct failure, never every poll."""
+    global _IG_V1262_LAST_CDP_DIAGNOSTIC
+    if reason != _IG_V1262_LAST_CDP_DIAGNOSTIC:
+        logger.info("IG v12.62 CDP status: %s", reason)
+        _IG_V1262_LAST_CDP_DIAGNOSTIC = reason
+
+
+
+def _ig_v1253_attached_status(p, user_data_dir: str) -> tuple[bool, str] | None:
+    """Inspect an existing dedicated IG Parser instead of opening its locked profile.
+
+    Do not navigate, click, change the active account or close the user's Chrome.
+    Multiple account identities are acceptable: only a current IG session matters.
+    """
+    port, endpoint_state = _ig_v1262_check_cdp_endpoint(user_data_dir)
+    if port is None:
+        # A closed IG Parser needs no warning; a *stale* port file does.
+        if _ig_v1253_live_debug_port(user_data_dir) is not None:
+            _ig_v1262_report_cdp_diagnostic(endpoint_state)
+        return None
+    browser = None
+    try:
+        browser = p.chromium.connect_over_cdp(
+            f"http://127.0.0.1:{port}", timeout=3500,
+        )
+        contexts = browser.contexts
+        if not contexts:
+            return False, "狀態無法確認"
+        # A Chrome debugging profile may expose multiple tabs/contexts.
+        any_session_cookie = False
+        for context in contexts:
+            cookies = context.cookies(["https://www.instagram.com/"])
+            has_session = _ig_v1251_session_cookie_evidence(cookies)
+            any_session_cookie = any_session_cookie or has_session
+            for page in context.pages:
+                u = str(page.url or "").lower()
+                if not u.startswith(("https://www.instagram.com/", "https://instagram.com/")):
+                    continue
+                login_path = any(x in u for x in (
+                    "/accounts/login", "/accounts/signup", "/challenge/", "/checkpoint/"
+                ))
+                if login_path:
+                    continue
+                try:
+                    state = page.evaluate(r"""() => ({
+                        login: !!document.querySelector('input[name="username"],input[name="password"]'),
+                        app: !!document.querySelector('a[href="/direct/inbox/"], a[href="/explore/"], a[href="/accounts/activities/"]'),
+                        profile: !!document.querySelector('a[href^="/accounts/edit"],a[href^="/accounts/switch/"]')
+                    })""") or {}
+                except Exception:
+                    state = {}
+                if has_session and not state.get("login") and (state.get("app") or state.get("profile")):
+                    _ig_v1262_report_cdp_diagnostic("CDP 已恢復")
+                    return True, "已登入"
+            # Session cookie by itself is not confirmation of a live login.
+        if any_session_cookie:
+            return False, "Cookie 存在（登入未驗證）"
+        return False, "Profile 使用中（無有效 Session 證據）"
+    except Exception as exc:
+        # Do not expose CDP WebSocket URLs, cookies, or browser internals.
+        detail = str(exc).lower()
+        if "timeout" in detail or "timed out" in detail:
+            reason = "CDP 連線逾時"
+        elif "refused" in detail or "econnrefused" in detail:
+            reason = "CDP 連線失敗（連線遭拒）"
+        elif "websocket" in detail or "http" in detail:
+            reason = "CDP WebSocket 連線失敗"
+        else:
+            reason = f"CDP Playwright 附加失敗（{type(exc).__name__}）"
+        _ig_v1262_report_cdp_diagnostic(reason)
+        return None
+    finally:
+        # Closing a Playwright CDP *connection* must not close the existing Chrome.
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+# v12.55: status checking must not flood console when the profile is busy.
+_IG_V1255_LAST_LOGIN_STATE = None
+
+
+def _ig_v1255_report_login_check_state(state: str) -> None:
+    global _IG_V1255_LAST_LOGIN_STATE
+    if state != _IG_V1255_LAST_LOGIN_STATE:
+        logger.info("IG login verification unavailable: %s", state)
+        _IG_V1255_LAST_LOGIN_STATE = state
+
+
+def _ig_v1255_is_long_reel_share(url: str) -> bool:
+    """Real IG shortcode IDs are short; do not fabricate a canonical ID from an alias."""
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(url)
+        if p.hostname not in {"instagram.com", "www.instagram.com"}:
+            return False
+        m = re.fullmatch(r"/(?:reel|reels)/([A-Za-z0-9_-]+)/?", p.path)
+        return bool(m and len(m.group(1)) > 20)
+    except Exception:
+        return False
+
+
+def _ig_v1255_strict_canonical_reel(hrefs: list[str]) -> str | None:
+    """Accept only actual canonical metadata on an Instagram page.
+
+    Do not trim long share tokens or guess their underlying shortcode.
+    """
+    from urllib.parse import urlparse
+    for href in hrefs:
+        try:
+            p = urlparse(str(href or ""))
+            if p.hostname not in {"www.instagram.com", "instagram.com"}:
+                continue
+            m = re.fullmatch(r"/(?:reel|reels)/([A-Za-z0-9_-]{5,20})/?", p.path)
+            if m:
+                return f"https://www.instagram.com/reel/{m.group(1)}/"
+        except Exception:
+            pass
+    return None
+
+
+
+# v12.57: reuse the *same dedicated authenticated profile* as the working
+# carousel route. A new anonymous headless context cannot verify followers-only
+# Reels even when IG Parser is already logged in.
+def _ig_v1257_alias_browser_context(p):
+    root = _resolve_chrome_user_data_dir()
+    # v12.63: reject stale/unresponsive CDP ports BEFORE Playwright attach.
+    port, _cdp_reason = _ig_v1262_check_cdp_endpoint(root) if root else (None, "no profile")
+    if port:
+        try:
+            browser = p.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{port}", timeout=4000
+            )
+            if browser.contexts:
+                logger.info("IG v12.57 long-Reel transport: existing authenticated IG Parser")
+                return browser, browser.contexts[0], True, ""
+            browser.close()
+        except Exception as exc:
+            logger.info("IG v12.57 CDP attachment unavailable: %s", type(exc).__name__)
+    if root and os.path.isdir(root):
+        profile_dir = _resolve_chrome_profile_directory()
+        context, runtime = _launch_ig_persistent_context_resilient(
+            p, root, profile_dir, headless_mode=True
+        )
+        logger.info("IG v12.57 long-Reel transport: dedicated profile%s", " snapshot" if runtime else "")
+        return None, context, False, runtime
+    # On a new installation cookies.txt is the only available identity source.
+    # Do NOT turn a no-cookie context into an apparently authenticated one.
+    cookie_path = _cookie_file if (_cookie_file and os.path.exists(_cookie_file)) else COOKIES_FILE
+    cookies = _load_netscape_cookies(cookie_path, "instagram.com")
+    if not cookies:
+        raise RuntimeError("No IG Parser profile or Instagram cookie session")
+    browser = _ig_v1250_launch_headless_browser(p, args=[])
+    context = browser.new_context()
+    context.add_cookies(cookies)
+    logger.info("IG v12.57 long-Reel transport: legacy cookies only")
+    return browser, context, False, ""
+
+
+def _ig_v1257_close_alias_context(browser, context, attached, runtime):
+    if not attached and context is not None:
+        try: context.close()
+        except Exception: pass
+    if browser is not None and not attached:
+        try: browser.close()
+        except Exception: pass
+    if runtime:
+        try: shutil.rmtree(runtime, ignore_errors=True)
+        except Exception: pass
+
+
+# v12.56: an IG long /reels/ URL can be a *directly playable alias* even
+# when the response does not expose an ordinary 11-character shortcode.
+# Capture only a standalone MP4 that the verified ORIGINAL page's single
+# foreground video actually uses. Never take recommendation/background video.
+def _ig_v1256_player_evidence(page, input_url: str) -> dict:
+    try:
+        from urllib.parse import urlparse
+        expected = urlparse(input_url)
+        actual = urlparse(str(page.url or ''))
+        if actual.hostname not in ('www.instagram.com', 'instagram.com'):
+            return {}
+        # Instagram may change /reel/ to /reels/ without changing media ID.
+        # Keep the entire long token unchanged and verify exact path identity.
+        norm=lambda x: re.sub(r'^/reels/', '/reel/', x.rstrip('/'))
+        if norm(actual.path) != norm(expected.path):
+            # A redirect to a *verified short canonical reel* can be legitimate.
+            # Do not accept a redirect to another long token or an arbitrary URL.
+            short = _ig_v1255_strict_canonical_reel([str(page.url or '')])
+            if not short:
+                return {}
+        data = page.evaluate(r"""() => {
+           const all = [...document.querySelectorAll('video')].filter(v => {
+             const r=v.getBoundingClientRect();
+             return r.width>=180 && r.height>=180 && r.bottom>0 &&
+                    r.top<innerHeight && r.right>0 && r.left<innerWidth;
+           });
+           return all.map(v => ({
+             src: v.currentSrc || v.src || '',
+             playing: !v.paused && v.readyState>=2,
+             time: Number(v.currentTime || 0),
+             duration: Number(v.duration || 0),
+             width: v.videoWidth, height: v.videoHeight
+           }));
+        }""") or []
+        if len(data)!=1:
+            return {}
+        v=data[0]
+        if not v.get('playing') or float(v.get('time') or 0)<0.2:
+            return {}
+        if int(v.get('width') or 0)<120 or int(v.get('height') or 0)<120:
+            return {}
+        return v
+    except Exception:
+        return {}
+
+# v12.60: non-invasive, isolated-tab provenance bookkeeping for Instagram's
+# fetch -> Blob/ObjectURL or fetch -> MediaSource/SourceBuffer pipelines.
+# Only works when byte ownership is visible through these browser APIs; an
+# unbound blob: URL is NEVER proof of identity for arbitrary MP4 requests.
+_IG_V1260_FETCH_PROVENANCE_SCRIPT = r"""(() => {
+  if (globalThis.__igReelFetchOwnership) return;
+  // Runs only in the isolated target tab, before page scripts.
+  const origins = new WeakMap(), streamOrigins = new WeakMap();
+  const readers = new WeakMap(), objects = new Map();
+  let capturedChunks = 0, appended = 0, unboundAppends = 0;
+  const record = (obj, urls) => {
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
+    const list = (urls || []).filter(u => typeof u === 'string' && /^https:\/\//.test(u));
+    if (!list.length) return;
+    const existing = origins.get(obj) || new Set();
+    for (const u of list) existing.add(u);
+    origins.set(obj, existing);
+  };
+  const read = obj => obj && (typeof obj === 'object' || typeof obj === 'function')
+      ? [...(origins.get(obj) || [])] : [];
+  const recordBytes = (bytes, urls) => {
+    record(bytes, urls);
+    try { if (ArrayBuffer.isView(bytes)) record(bytes.buffer, urls); } catch (_) {}
+  };
+  const bytesOrigins = bytes => {
+    const direct = read(bytes);
+    if (direct.length) return direct;
+    return ArrayBuffer.isView(bytes) ? read(bytes.buffer) : [];
+  };
+  try {
+    const nativeArrayBuffer = Response.prototype.arrayBuffer;
+    Response.prototype.arrayBuffer = async function(...args) {
+      const data = await nativeArrayBuffer.apply(this, args);
+      record(data, [this.url]);
+      return data;
+    };
+    const nativeBlob = Response.prototype.blob;
+    Response.prototype.blob = async function(...args) {
+      const data = await nativeBlob.apply(this, args);
+      record(data, [this.url]);
+      return data;
+    };
+    // Instagram may consume fetch Response.body as a ReadableStream, not
+    // Response.arrayBuffer()/blob(). In that case the older tracer sees 0 URLs.
+    let proto = Response.prototype;
+    while (proto && !Object.getOwnPropertyDescriptor(proto, 'body')) proto = Object.getPrototypeOf(proto);
+    const descriptor = proto && Object.getOwnPropertyDescriptor(proto, 'body');
+    if (descriptor && descriptor.get && descriptor.configurable) {
+      Object.defineProperty(proto, 'body', {
+        ...descriptor,
+        get: function() {
+          const stream = descriptor.get.call(this);
+          if (stream) record(stream, [this.url]);
+          return stream;
+        }
+      });
+    }
+    if (typeof ReadableStream !== 'undefined' && ReadableStream.prototype.getReader) {
+      const getReader = ReadableStream.prototype.getReader;
+      ReadableStream.prototype.getReader = function(...args) {
+        const reader = getReader.apply(this, args);
+        record(reader, read(this));
+        return reader;
+      };
+    }
+    if (typeof ReadableStreamDefaultReader !== 'undefined' && ReadableStreamDefaultReader.prototype.read) {
+      const nativeRead = ReadableStreamDefaultReader.prototype.read;
+      ReadableStreamDefaultReader.prototype.read = async function(...args) {
+        const result = await nativeRead.apply(this, args);
+        if (result && !result.done && result.value) {
+          const owner = read(this);
+          if (owner.length) { recordBytes(result.value, owner); capturedChunks++; }
+        }
+        return result;
+      };
+    }
+    if (typeof Uint8Array !== 'undefined') {
+      for (const method of ['slice','subarray']) {
+        const native = Uint8Array.prototype[method];
+        Uint8Array.prototype[method] = function(...args) {
+          const output = native.apply(this, args);
+          recordBytes(output, bytesOrigins(this));
+          return output;
+        };
+      }
+      // SourceBuffers often receive a fresh concatenated byte array.
+      const nativeSet = Uint8Array.prototype.set;
+      Uint8Array.prototype.set = function(array, ...args) {
+        const result = nativeSet.call(this, array, ...args);
+        recordBytes(this, bytesOrigins(array));
+        return result;
+      };
+    }
+    const bufferSlice = ArrayBuffer.prototype.slice;
+    ArrayBuffer.prototype.slice = function(...args) {
+      const out = bufferSlice.apply(this, args);
+      record(out, read(this));
+      return out;
+    };
+    const nativeCreate = URL.createObjectURL;
+    URL.createObjectURL = function(obj) {
+      const url = nativeCreate.call(this, obj);
+      objects.set(url, { obj });
+      if (objects.size > 256) objects.delete(objects.keys().next().value);
+      return url;
+    };
+    // Do not discard provenance on revoke: video.currentSrc may continue to
+    // reference the same blob: URL after the app revokes it.
+    if (typeof MediaSource !== 'undefined' && MediaSource.prototype.addSourceBuffer) {
+      const nativeAdd = MediaSource.prototype.addSourceBuffer;
+      MediaSource.prototype.addSourceBuffer = function(mime, ...args) {
+        const sb = nativeAdd.call(this, mime, ...args);
+        const parent = this;
+        const video = /^video\//i.test(String(mime || ''));
+        const nativeAppend = sb.appendBuffer;
+        sb.appendBuffer = function(data) {
+          appended++;
+          const related = bytesOrigins(data);
+          if (related.length) {
+            if (video) record(parent, related);
+          } else if (video) unboundAppends++;
+          return nativeAppend.call(this, data);
+        };
+        return sb;
+      };
+    }
+    globalThis.__igReelFetchOwnership = {
+      sources(blobUrl) {
+        const entry = objects.get(blobUrl);
+        if (!entry) return [];
+        return [...new Set(read(entry.obj))];
+      },
+      diagnostics() {
+        return { capturedChunks, appended, unboundAppends,
+                 objectUrls: objects.size };
+      }
+    };
+  } catch (_) { /* No global failure: fail closed in Python if unbound. */ }
+})();"""
+
+
+def _ig_v1260_bound_player_urls(page, evidence: dict) -> tuple[list[str], str]:
+    """Bind fetch URL(s) to the ONE visible playing video's currentSrc.
+
+    A blob: without instrumented browser-provenance is not accepted; page-wide
+    performance URLs are NOT sufficient for this binding.
+    """
+    src = str((evidence or {}).get('src') or '')
+    if src.startswith(('https://', 'http://')):
+        return [src], 'direct currentSrc'
+    if not src.startswith('blob:'):
+        return [], 'player has no HTTP/blob source'
+    try:
+        urls = page.evaluate(r"""src =>
+           globalThis.__igReelFetchOwnership?.sources(src) || []""", src) or []
+    except Exception:
+        urls = []
+    validated = []
+    for u in urls:
+        u = str(u or '')
+        if (u.startswith('https://') and _looks_like_real_ig_media_url(u)
+                and _ig_v1260_trusted_video_host(u)):
+            if u not in validated:
+                validated.append(u)
+    return validated, ('provenance-bound blob' if validated else 'blob without fetch ownership')
+
+
+def _ig_v1260_trusted_video_host(url: str) -> bool:
+    """Only allow Instagram/Meta media CDN endpoints for this recovery."""
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(url).hostname or '').lower()
+        return (host == 'cdninstagram.com'
+                or host.endswith('.cdninstagram.com')
+                or host == 'fbcdn.net'
+                or host.endswith('.fbcdn.net'))
+    except Exception:
+        return False
+
+
+def _ig_v1260_mp4_response_meta(response) -> dict | None:
+    """Collect response *headers* first; never harvest all page videos by body."""
+    try:
+        status = int(response.status)
+        if status not in (200, 206):
+            return None
+        src = str(response.url or '')
+        from urllib.parse import urlsplit
+        parsed = urlsplit(src)
+        if (parsed.scheme != 'https' or not _looks_like_real_ig_media_url(src)
+                or not _ig_v1260_trusted_video_host(src)):
+            return None
+        hdr = response.headers or {}
+        mime = str(hdr.get('content-type') or '').split(';', 1)[0].lower().strip()
+        if mime != 'video/mp4':
+            return None
+        req_type = str(getattr(response.request, 'resource_type', '') or '')
+        if req_type not in ('fetch', 'xhr', 'media', 'other'):
+            return None
+        return {'url': src, 'status': status, 'mime': mime,
+                'range': str(hdr.get('content-range') or ''),
+                'size': str(hdr.get('content-length') or ''),
+                'request_type': req_type, 'response': response}
+    except Exception:
+        return None
+
+
+# v12.63: independently verify a completed MP4 against the *rendered frames*
+# of the exact foreground Reel. This is specifically for MSE/Worker transfers
+# where a browser Blob has no JS-traceable Fetch provenance. Do not infer
+# ownership from request ordering, content length, filename or CDN hostname.
+def _ig_v1263_frame_distance(left: bytes, right: bytes) -> float | None:
+    """Mean RGB absolute error of identically composed video screenshots."""
+    try:
+        import io
+        from PIL import Image, ImageChops, ImageStat, ImageOps
+        with Image.open(io.BytesIO(left)) as a, Image.open(io.BytesIO(right)) as b:
+            # Stretch same-aspect screenshots to comparable low resolution.
+            a = ImageOps.fit(a.convert('RGB'), (64, 64))
+            b = ImageOps.fit(b.convert('RGB'), (64, 64))
+            return float(sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3.0)
+    except Exception:
+        return None
+
+
+def _ig_v1263_target_video(page):
+    """Select the same single on-screen playing video used by the identity gate."""
+    try:
+        handle = page.evaluate_handle(r"""() => {
+          const found = [...document.querySelectorAll('video')].filter(v => {
+            const r = v.getBoundingClientRect();
+            return r.width >= 180 && r.height >= 180 && r.bottom > 0 &&
+              r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+          });
+          return found.length === 1 ? found[0] : null;
+        }""")
+        element = handle.as_element()
+        if element is None:
+            handle.dispose()
+        return element
+    except Exception:
+        return None
+
+
+def _ig_v1263_rendered_mp4_match(page, target, body: bytes,
+                                  times: tuple[float, float],
+                                  references: tuple[bytes, bytes]) -> tuple[bool, str]:
+    """Decode candidate in an isolated temporary video element and compare 2 frames.
+
+    No browser media/CDN credentials or source URLs are exported. Frame content
+    alone is not sufficient unless BOTH time-separated frames match AND the
+    real target has changed meaningfully between them.
+    """
+    import base64
+    handle = None
+    try:
+        encoded = base64.b64encode(body).decode('ascii')
+        dimensions = target.bounding_box() or {}
+        width = max(80, min(240, int(float(dimensions.get('width') or 200))))
+        height = max(80, min(360, int(width * float(dimensions.get('height') or 320) /
+                                 max(1., float(dimensions.get('width') or 200)))))
+        handle = page.evaluate_handle(r"""async args => {
+          const {b64,width,height} = args;
+          let parts = [];
+          for (let i = 0; i < b64.length; i += 65536) {
+            let raw = atob(b64.slice(i, i + 65536));
+            let arr = new Uint8Array(raw.length);
+            for (let j = 0; j < raw.length; j++) arr[j] = raw.charCodeAt(j);
+            parts.push(arr);
+          }
+          const uri = URL.createObjectURL(new Blob(parts, {type:'video/mp4'}));
+          const el = document.createElement('video');
+          el.muted = true; el.playsInline = true; el.preload='auto';
+          el.style.cssText = `position:fixed;left:0;top:0;width:${width}px;height:${height}px;z-index:2147483647;object-fit:contain;background:black;`;
+          el.src = uri;
+          document.body.appendChild(el);
+          el.__igCandidateUrl = uri;
+          return el;
+        }""", {'b64': encoded, 'width': width, 'height': height})
+        candidate = handle.as_element()
+        if candidate is None:
+            return False, 'candidate DOM unavailable'
+        # Load metadata before seeking, and reject resolution/duration mismatch.
+        candidate.evaluate(r"""v => new Promise((res, rej) => {
+          if (v.readyState >= 1) return res();
+          const t = setTimeout(() => rej(Error('metadata timeout')), 6000);
+          v.addEventListener('loadedmetadata', () => {clearTimeout(t);res()}, {once:true});
+          v.addEventListener('error', () => {clearTimeout(t);rej(Error('decode error'))}, {once:true});
+        })""", timeout=7500)
+        meta = candidate.evaluate('v => ({duration:v.duration,width:v.videoWidth,height:v.videoHeight})')
+        expected = target.evaluate('v => ({duration:v.duration,width:v.videoWidth,height:v.videoHeight})')
+        duration = float(meta.get('duration') or 0)
+        target_duration = float(expected.get('duration') or 0)
+        if duration < times[1] + .1 or target_duration < times[1] + .1:
+            return False, 'insufficient duration'
+        if abs(duration - target_duration) > max(1.5, target_duration * .025):
+            return False, 'duration mismatch'
+        if min(int(meta.get('width') or 0), int(meta.get('height') or 0)) < 120:
+            return False, 'candidate resolution too small'
+        matches=[]
+        for t, screenshot in zip(times, references):
+            candidate.evaluate(r"""async (v, time) => {
+              await new Promise((res,rej) => {
+                const timeout=setTimeout(() => rej(Error('seek timeout')),5000);
+                v.addEventListener('seeked', () => {clearTimeout(timeout);res()}, {once:true});
+                v.currentTime=time;
+              });
+            }""", t, timeout=6000)
+            other = candidate.screenshot(timeout=4000)
+            distance = _ig_v1263_frame_distance(screenshot, other)
+            if distance is None or distance >= 15.0:
+                return False, 'frame content mismatch'
+            matches.append(distance)
+        return True, 'two synchronized frame matches'
+    except Exception as exc:
+        return False, 'frame verification unavailable: ' + type(exc).__name__
+    finally:
+        if handle is not None:
+            try:
+                handle.evaluate(r"""v => {
+                  const u=v.__igCandidateUrl;
+                  v.removeAttribute('src');v.load();v.remove();
+                  if (u) URL.revokeObjectURL(u);
+                }""")
+            except Exception:
+                pass
+            try: handle.dispose()
+            except Exception: pass
+
+
+# v12.64: inspect complete ISO BMFF top-level boxes before expensive decoding.
+# `video/mp4` and HTTP 200 alone are not proof of a standalone MP4: IG may
+# serve hundreds of initialization/fragment requests on the same Reel page.
+def _ig_v1265_mp4_box_diagnostic(body: bytes) -> dict:
+    """Parse ISO BMFF top-level boxes without confusing payload text with boxes.
+
+    This is a *classification* tool, not a fragmented-MP4 assembler. Only
+    independently complete assets may proceed to the existing frame gate.
+    Return only box kinds/offset-derived metadata; no URLs or media bytes.
+    """
+    import struct
+    if not isinstance(body, bytes) or len(body) < 8:
+        return {'kind': 'too_short', 'boxes': (), 'offset': 0}
+    pos, size_total, entries, moov = 0, len(body), [], None
+    while pos + 8 <= size_total:
+        size = struct.unpack_from('>I', body, pos)[0]
+        kind = body[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > size_total:
+                return {'kind': 'truncated_extended_box', 'boxes': tuple(x[0] for x in entries), 'offset': pos}
+            size = struct.unpack_from('>Q', body, pos + 8)[0]
+            header = 16
+        elif size == 0:
+            size = size_total - pos
+        if size < header or pos + size > size_total:
+            return {'kind': 'truncated_or_invalid_box', 'boxes': tuple(x[0] for x in entries), 'offset': pos}
+        # Reject arbitrary data masquerading as boxes; each type must be four
+        # printable ASCII characters (standard registered ISO BMFF box types).
+        if not all(32 <= c <= 126 for c in kind):
+            return {'kind': 'non_bmff_payload', 'boxes': tuple(x[0] for x in entries), 'offset': pos}
+        entries.append((kind, pos, pos + size, header))
+        if kind == b'moov':
+            moov = (pos + header, pos + size)
+        pos += size
+    if pos != size_total:
+        return {'kind': 'trailing_partial_box', 'boxes': tuple(x[0] for x in entries), 'offset': pos}
+    kinds = {item[0] for item in entries}
+    # An fMP4 with ftyp+moov+moof+mdat in a single response is a valid
+    # independently packaged asset; a bare moof/mdat segment is not.
+    if {b'ftyp', b'moov', b'mdat'} <= kinds:
+        result_kind = 'standalone_fragmented' if b'moof' in kinds else 'standalone'
+    elif b'moov' in kinds or b'ftyp' in kinds:
+        result_kind = 'initialization_only'
+    elif b'moof' in kinds or b'styp' in kinds or b'mdat' in kinds:
+        result_kind = 'media_fragment_only'
+    else:
+        result_kind = 'other_bmff'
+    duration = None
+    if moov:
+        start, end = moov
+        cursor = start
+        while cursor + 8 <= end:
+            length = struct.unpack_from('>I', body, cursor)[0]
+            tag = body[cursor + 4:cursor + 8]
+            head = 8
+            if length == 1:
+                if cursor + 16 > end: break
+                length = struct.unpack_from('>Q', body, cursor + 8)[0]
+                head = 16
+            elif length == 0:
+                length = end - cursor
+            if length < head or cursor + length > end: break
+            if tag == b'mvhd':
+                ptr = cursor + head
+                if ptr + 4 <= cursor + length:
+                    version = body[ptr]
+                    if version == 0 and ptr + 20 <= cursor + length:
+                        scale = struct.unpack_from('>I',body,ptr+12)[0]
+                        ticks = struct.unpack_from('>I',body,ptr+16)[0]
+                    elif version == 1 and ptr + 32 <= cursor + length:
+                        scale = struct.unpack_from('>I',body,ptr+20)[0]
+                        ticks = struct.unpack_from('>Q',body,ptr+24)[0]
+                    else:
+                        scale, ticks = 0, 0
+                    if scale and 0 < ticks < (1<<63):
+                        duration = ticks / scale
+                break
+            cursor += length
+    return {'kind': result_kind,
+            'boxes': tuple(x[0] for x in entries), 'duration': duration, 'offset': pos}
+
+
+
+
+# v12.66: strictly provenance-bound reconstruction of fragmented MP4.
+# A shared CDN host, track ID, or nearby request timing never establishes
+# ownership. Only bytewise-identical *full resource URLs* may be combined.
+def _ig_v1266_boxes(data: bytes, begin: int = 0, end: int | None = None):
+    """Return complete ISO BMFF boxes or None for malformed/truncated data."""
+    import struct
+    if end is None:
+        end = len(data)
+    pos, result = begin, []
+    while pos + 8 <= end:
+        n = struct.unpack_from('>I', data, pos)[0]
+        typ = data[pos+4:pos+8]
+        header = 8
+        if n == 1:
+            if pos + 16 > end:
+                return None
+            n = struct.unpack_from('>Q', data, pos+8)[0]
+            header = 16
+        elif n == 0:
+            n = end-pos
+        if n < header or pos+n > end or not all(32 <= b <= 126 for b in typ):
+            return None
+        result.append((typ, pos, pos+header, pos+n))
+        pos += n
+    return result if pos == end else None
+
+
+def _ig_v1266_fragment_info(body: bytes):
+    """Track IDs, fragment sequence, decode times; fail closed on ambiguity."""
+    import struct
+    boxes = _ig_v1266_boxes(body)
+    if not boxes:
+        return None
+    moofs = [x for x in boxes if x[0] == b'moof']
+    if len(moofs) != 1 or not any(x[0] == b'mdat' for x in boxes):
+        return None
+    inner = _ig_v1266_boxes(body, moofs[0][2], moofs[0][3])
+    if not inner:
+        return None
+    seqs = [x for x in inner if x[0] == b'mfhd']
+    trafs = [x for x in inner if x[0] == b'traf']
+    if len(seqs) != 1 or len(trafs) != 1 or seqs[0][3]-seqs[0][2] < 8:
+        return None
+    sequence = struct.unpack_from('>I', body, seqs[0][2]+4)[0]
+    traf = _ig_v1266_boxes(body, trafs[0][2], trafs[0][3])
+    if not traf:
+        return None
+    tfhd = [x for x in traf if x[0] == b'tfhd']
+    tfdt = [x for x in traf if x[0] == b'tfdt']
+    if len(tfhd) != 1 or len(tfdt) != 1 or tfhd[0][3]-tfhd[0][2] < 8:
+        return None
+    track_id = struct.unpack_from('>I', body, tfhd[0][2]+4)[0]
+    dt = tfdt[0][2]
+    if dt + 8 > tfdt[0][3]:
+        return None
+    version = body[dt]
+    if version == 1:
+        if dt+12 > tfdt[0][3]:
+            return None
+        decode_time = struct.unpack_from('>Q', body, dt+4)[0]
+    elif version == 0:
+        decode_time = struct.unpack_from('>I', body, dt+4)[0]
+    else:
+        return None
+    return (track_id, sequence, decode_time)
+
+
+def _ig_v1266_init_tracks(body: bytes):
+    """Read tkhd track IDs from a single ftyp/moov initialization response."""
+    import struct
+    boxes = _ig_v1266_boxes(body)
+    if not boxes or not any(x[0] == b'ftyp' for x in boxes):
+        return None
+    moovs = [x for x in boxes if x[0] == b'moov']
+    if len(moovs) != 1:
+        return None
+    moov = _ig_v1266_boxes(body, moovs[0][2], moovs[0][3])
+    if not moov:
+        return None
+    tracks = set()
+    for trak in (x for x in moov if x[0] == b'trak'):
+        children = _ig_v1266_boxes(body, trak[2], trak[3])
+        if not children:
+            return None
+        headers = [x for x in children if x[0] == b'tkhd']
+        if len(headers) != 1:
+            return None
+        h = headers[0]
+        version = body[h[2]] if h[2] < h[3] else -1
+        offset = 20 if version == 1 else 12 if version == 0 else -1
+        if offset < 0 or h[2]+offset+4 > h[3]:
+            return None
+        tracks.add(struct.unpack_from('>I', body, h[2]+offset)[0])
+    return tracks or None
+
+
+def _ig_v1266_sidx_references(body: bytes):
+    """Read a single flat Segment Index Box (SIDX) with explicit byte sizes."""
+    import struct
+    boxes = _ig_v1266_boxes(body)
+    if not boxes:
+        return None
+    refs = [x for x in boxes if x[0] == b'sidx']
+    if len(refs) != 1:
+        return None
+    _, _, start, end = refs[0]
+    if start + 12 > end:
+        return None
+    version = body[start]
+    if version not in (0, 1):
+        return None
+    track_id, timescale = struct.unpack_from('>II', body, start+4)
+    if not timescale or not track_id:
+        return None
+    ptr = start + (20 if version == 0 else 28)
+    if ptr + 4 > end:
+        return None
+    count = struct.unpack_from('>H', body, ptr+2)[0]
+    ptr += 4
+    if count == 0 or count > 1000 or ptr + count*12 != end:
+        return None
+    lengths = []
+    for _ in range(count):
+        packed, duration, flags = struct.unpack_from('>III', body, ptr)
+        ptr += 12
+        if packed & 0x80000000 or not packed & 0x7fffffff or not duration:
+            return None  # nested references are not supported
+        lengths.append(packed & 0x7fffffff)
+    return track_id, tuple(lengths)
+
+
+def _ig_v1266_reconstruct_same_resource(records: list[tuple[str, bytes, str]]):
+    """Return reconstruction candidates ONLY when exact URL proves common origin.
+
+    A sequence gap, duplicate sequence with different bytes, incompatible track,
+    out-of-order decode time, or ambiguous init disqualifies that resource.
+    No guessing based on Instagram CDN names or chronology.
+    """
+    groups = {}
+    for url, body, kind in records:
+        if kind in ('initialization_only', 'media_fragment_only', 'other_bmff'):
+            groups.setdefault(url, []).append((body, kind))
+    stats = {'resource_groups': len(groups), 'eligible': 0,
+             'ambiguous': 0, 'unpaired': 0, 'fragments': 0,
+             'multi_init': 0, 'index_ambiguous': 0,
+             'track_mismatch': 0, 'sequence_gap': 0,
+             'time_order': 0, 'sidx_size_mismatch': 0,
+             'invalid_assembly': 0}
+    output = []
+    for url, items in groups.items():
+        inits = [(b, _ig_v1266_init_tracks(b)) for b, k in items if k == 'initialization_only']
+        frags = [(b, _ig_v1266_fragment_info(b)) for b, k in items if k == 'media_fragment_only']
+        indexes = [(b, _ig_v1266_sidx_references(b)) for b, k in items if k == 'other_bmff']
+        if not inits or not frags or not indexes:
+            stats['unpaired'] += 1
+            continue
+        # Identical bytes may appear in duplicate responses. Different init
+        # variants with the same URL are ambiguous and cannot be assembled.
+        uniq_init = {hashlib.sha256(b).digest(): (b, t) for b, t in inits}
+        if len(uniq_init) != 1:
+            stats['ambiguous'] += 1
+            stats['multi_init'] += 1
+            continue
+        init, tracks = next(iter(uniq_init.values()))
+        valid_indexes = {hashlib.sha256(b).digest(): info for b, info in indexes if info is not None}
+        if len(valid_indexes) != 1:
+            stats['ambiguous'] += 1
+            stats['index_ambiguous'] += 1
+            continue
+        sidx_reference_id, expected_sizes = next(iter(valid_indexes.values()))
+        if not tracks or any(info is None or info[0] not in tracks for _, info in frags):
+            stats['ambiguous'] += 1
+            stats['track_mismatch'] += 1
+            continue
+        # One media track per output. Multiple tracks require a formal
+        # interleaving/muxing step and must not be concatenated blindly.
+        # ISO BMFF sidx.reference_ID identifies the referenced stream;
+        # it is NOT required to equal the tkhd/tfhd track_ID. Verify the
+        # actual media track using tkhd and tfhd instead.
+        if len(tracks) != 1 or len({info[0] for _, info in frags}) != 1:
+            stats['ambiguous'] += 1
+            stats['track_mismatch'] += 1
+            continue
+        unique_seq = {}
+        conflict = False
+        for body, info in frags:
+            seq = info[1]
+            if seq in unique_seq and unique_seq[seq][0] != body:
+                conflict = True
+                break
+            unique_seq[seq] = (body, info)
+        seqs = sorted(unique_seq)
+        # mfhd.sequence_number is not guaranteed to start at 1 (e.g. after
+        # an earlier initialization or a nonzero initial segment). SIDX
+        # matching, strict contiguous sequence and frame identity are the
+        # completeness / ownership guards; never assume a fixed start.
+        if conflict or not seqs or any(b != a+1 for a, b in zip(seqs, seqs[1:])):
+            stats['ambiguous'] += 1
+            stats['sequence_gap'] += 1
+            continue
+        ordered = [unique_seq[n] for n in seqs]
+        times = [info[2] for _, info in ordered]
+        if any(b <= a for a, b in zip(times, times[1:])):
+            stats['ambiguous'] += 1
+            stats['time_order'] += 1
+            continue
+        # SIDX must explicitly cover every fragment, byte for byte; prevents
+        # claiming a partial prefix to be a complete movie.
+        if len(expected_sizes) != len(ordered) or any(
+                len(item[0]) != size for item, size in zip(ordered, expected_sizes)):
+            stats['ambiguous'] += 1
+            stats['sidx_size_mismatch'] += 1
+            continue
+        assembled = init + b''.join(item[0] for item in ordered)
+        if _ig_v1265_mp4_box_diagnostic(assembled)['kind'] != 'standalone_fragmented':
+            stats['ambiguous'] += 1
+            stats['invalid_assembly'] += 1
+            continue
+        output.append((url, assembled))
+        stats['eligible'] += 1
+        stats['fragments'] += len(ordered)
+    return output, stats
+
+
+# v12.68: Some Instagram CDN requests return individual ISO BMFF byte spans
+# using ?bytestart=N&byteend=M even when HTTP status is 200 and the response
+# Content-Range header is absent.  Full URLs differ per span, so v12.67's
+# exact-URL grouping always yields unpaired singletons.  Strip ONLY these two
+# transport coordinates; retain all other signed parameters and the full path.
+def _ig_v1268_range_resource(url: str):
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        u = urlsplit(url)
+        if u.scheme != 'https' or not _ig_v1260_trusted_video_host(url):
+            return None
+        params = parse_qsl(u.query, keep_blank_values=True)
+        coords = {}
+        keep = []
+        for key, value in params:
+            if key.lower() in ('bytestart', 'byteend'):
+                if key.lower() in coords or not value.isdecimal():
+                    return None
+                coords[key.lower()] = int(value)
+            else:
+                keep.append((key, value))
+        if set(coords) != {'bytestart', 'byteend'}:
+            return None
+        start, end = coords['bytestart'], coords['byteend']
+        if start < 0 or end < start or end - start + 1 > 45_000_000:
+            return None
+        # Keep parameter order, signed tokens, resource pathname, and host.
+        # Different quality/asset signatures are NEVER merged.
+        identity = urlunsplit((u.scheme, u.netloc, u.path,
+                               urlencode(keep), u.fragment))
+        return identity, start, end
+    except Exception:
+        return None
+
+
+def _ig_v1268_sidx_end(body: bytes, absolute_start: int):
+    """Absolute exclusive end of an indexed movie, if the SIDX is complete.
+
+    SIDX first_offset is relative to the end of the SIDX box.  This checks
+    the *whole* declared indexed extent, unlike simply guessing the last
+    available segment is the end of the film.
+    """
+    import struct
+    boxes = _ig_v1266_boxes(body)
+    if not boxes:
+        return None
+    entries = [box for box in boxes if box[0] == b'sidx']
+    if len(entries) != 1:
+        return None
+    _, box_start, payload_start, box_end = entries[0]
+    if _ig_v1266_sidx_references(body) is None:
+        return None
+    version = body[payload_start]
+    if version == 0:
+        if payload_start + 20 > box_end:
+            return None
+        offset = struct.unpack_from('>I', body, payload_start + 16)[0]
+    elif version == 1:
+        if payload_start + 28 > box_end:
+            return None
+        offset = struct.unpack_from('>Q', body, payload_start + 20)[0]
+    else:
+        return None
+    _, lengths = _ig_v1266_sidx_references(body)
+    return absolute_start + box_end + offset + sum(lengths)
+
+
+def _ig_v1268_reconstruct_byteranges(records: list[tuple[str, bytes, str]]):
+    """Reassemble ONLY fully contiguous, indexed, same-signed-resource spans.
+
+    A missing byte, byte conflict, incomplete SIDX, nonzero initial offset,
+    malformed MP4 box or incomplete indexed tail fails closed.  The final
+    reconstructed asset must still pass the foreground Reel's *two frames*
+    and the existing media-integrity / geometry checks before SUCCESS.
+    """
+    groups = {}
+    stats = {'range_records': 0, 'resource_groups': 0, 'complete': 0,
+             'no_index': 0, 'gaps': 0, 'conflicts': 0, 'invalid': 0}
+    for url, body, kind in records:
+        result = _ig_v1268_range_resource(url)
+        if not result:
+            continue
+        key, begin, end = result
+        stats['range_records'] += 1
+        groups.setdefault(key, []).append((begin, end, body, kind))
+    stats['resource_groups'] = len(groups)
+    output = []
+    for identity, spans in groups.items():
+        # Preserve the exact on-wire offsets: a response with wrong declared
+        # byte length cannot establish completeness.
+        if any(len(body) != end-begin+1 for begin, end, body, _ in spans):
+            stats['invalid'] += 1
+            continue
+        starts = {}
+        conflict = False
+        for begin, end, body, _ in spans:
+            old = starts.get(begin)
+            if old is not None and (old[0] != end or old[1] != body):
+                conflict = True
+                break
+            starts[begin] = (end, body)
+        if conflict:
+            stats['conflicts'] += 1
+            continue
+        ordered = sorted((begin, *pair) for begin, pair in starts.items())
+        if not ordered or ordered[0][0] != 0:
+            stats['gaps'] += 1
+            continue
+        expected_end = None
+        for begin, end, body, _ in spans:
+            ending = _ig_v1268_sidx_end(body, begin)
+            if ending is not None:
+                if expected_end is not None and expected_end != ending:
+                    conflict = True
+                    break
+                expected_end = ending
+        if conflict:
+            stats['conflicts'] += 1
+            continue
+        if expected_end is None or expected_end > 250_000_000:
+            stats['no_index'] += 1
+            continue
+        cursor, parts = 0, []
+        for begin, end, body in ordered:
+            if begin != cursor or end + 1 > expected_end:
+                break
+            parts.append(body)
+            cursor = end+1
+        if cursor != expected_end:
+            stats['gaps'] += 1
+            continue
+        assembled = b''.join(parts)
+        if (_ig_v1265_mp4_box_diagnostic(assembled)['kind']
+                not in ('standalone_fragmented', 'standalone')):
+            stats['invalid'] += 1
+            continue
+        # The declared complete resource has been reconstructed, but identity
+        # of the user's foreground Reel is still NOT established here.
+        output.append((identity, assembled))
+        stats['complete'] += 1
+    return output, stats
+
+
+def _ig_v1264_mp4_top_boxes(body: bytes) -> dict:
+    """Accept only *self-contained* ISO BMFF candidates for frame decoding."""
+    report = _ig_v1265_mp4_box_diagnostic(body)
+    if report['kind'] not in ('standalone', 'standalone_fragmented'):
+        return {}
+    return {'duration': report['duration'], 'boxes': set(report['boxes'])}
+
+
+def _ig_v1263_visual_bound_response(page, responses: list[dict], ev: dict):
+    """v12.66: screen standalone MP4 and strictly provenance-bound fMP4.
+
+    The old `len(full)>24` gate skipped validation before reading any response.
+    Scan each unique full response sequentially with a bounded byte budget,
+    identify valid standalone MP4s using ISO BMFF box boundaries, screen known
+    movie durations, and only then perform the existing two-frame comparison.
+    Never return a success when any eligible candidate was left unchecked.
+    """
+    target = _ig_v1263_target_video(page)
+    if target is None:
+        return None, 'target video element ambiguous'
+    try:
+        target.evaluate('v => v.pause()')
+        t0 = float(target.evaluate('v => v.currentTime'))
+        duration = float(target.evaluate('v => v.duration'))
+        if not (1.0 <= t0 < duration - 1.8):
+            return None, 'target playback window unavailable'
+        first = target.screenshot(timeout=4000)
+        target.evaluate('v => v.play().catch(()=>{})')
+        page.wait_for_timeout(1500)
+        target.evaluate('v => v.pause()')
+        t1 = float(target.evaluate('v => v.currentTime'))
+        if t1 - t0 < .7:
+            return None, 'target frames did not advance'
+        second = target.screenshot(timeout=4000)
+        temporal = _ig_v1263_frame_distance(first, second)
+        if temporal is None or temporal < 16.0:
+            return None, 'target frames too similar to establish identity'
+
+        # v12.66: keep distinct HTTP 200 bodies even when they share the exact
+        # same signed URL; a dict keyed by URL silently discarded fragments.
+        full = [r for r in responses if r['status']==200 and not r['range']
+                and str(r['size'] or '').isdigit()
+                and 16 <= int(r['size']) <= 45_000_000]
+        if not full:
+            return None, 'no eligible HTTP 200 full MP4 response'
+
+        # Resource limits bound RAM/time, NOT the cardinality of the page list.
+        # Any limit reached before exhaustive checking causes RETRY, never success.
+        max_total_bytes = 768 * 1024 * 1024
+        max_visual_decodes = 48
+        total_bytes = 0
+        decoded = 0
+        inspected = 0
+        standalone = 0
+        duration_filtered = 0
+        duplicates = 0
+        box_categories = {}
+        box_examples = {}
+        accepted = []
+        fragment_records = []
+        seen_hashes = set()
+        incomplete_scan = ''
+        for r in full:
+            advertised_size = int(r['size'])
+            if total_bytes + advertised_size > max_total_bytes:
+                incomplete_scan = 'response scan byte budget exhausted'
+                break
+            # No recording of signed URLs or session cookies in the log.
+            try:
+                body = r['response'].body()
+            except Exception:
+                # A candidate that cannot be examined makes uniqueness unknown.
+                incomplete_scan = 'candidate MP4 response body inaccessible'
+                break
+            if body is None:
+                incomplete_scan = 'candidate MP4 response body missing'
+                break
+            total_bytes += len(body)
+            inspected += 1
+            if len(body) > 45_000_000:
+                incomplete_scan = 'candidate body exceeds MP4 safety limit'
+                break
+            # Keep same bytes at different signed byte-span URLs: they may
+            # represent distinct range positions required for reconstruction.
+            box_diag = _ig_v1265_mp4_box_diagnostic(body)
+            category = box_diag['kind']
+            if category in ('initialization_only', 'media_fragment_only', 'other_bmff'):
+                fragment_records.append((r['url'], body, category))
+            digest = hashlib.sha256(body).digest()
+            if digest in seen_hashes:
+                duplicates += 1
+                continue
+            seen_hashes.add(digest)
+            box_categories[category] = box_categories.get(category, 0) + 1
+            if category not in box_examples:
+                # Limit output to box identifiers and byte offsets; signed
+                # URLs, session tokens and media payload are never logged.
+                box_examples[category] = (
+                    '/'.join(x.decode('ascii', 'replace') for x in box_diag['boxes'][:6]),
+                    box_diag['offset'])
+            info = _ig_v1264_mp4_top_boxes(body)
+            if not info:
+                # This response is not a standalone MP4; e.g. a media fragment.
+                continue
+            standalone += 1
+            movie_duration = info['duration']
+            # Only reject durations that are DEFINITELY not the target movie.
+            # mvhd duration may be absent/unknown; that candidate stays in scope.
+            if movie_duration is not None and (
+                    movie_duration < t1 + .1 or
+                    abs(movie_duration - duration) > max(1.5, duration * .025)):
+                duration_filtered += 1
+                continue
+            if decoded >= max_visual_decodes:
+                incomplete_scan = 'visual decode budget exhausted after standalone screening'
+                break
+            decoded += 1
+            ok, reason = _ig_v1263_rendered_mp4_match(
+                page, target, body, (t0, t1), (first, second))
+            if ok:
+                accepted.append((r['url'], body))
+                if len(accepted) > 1:
+                    # Two different video bodies matched: never claim ownership.
+                    break
+            elif 'verification unavailable' in reason or 'DOM unavailable' in reason:
+                # Decoder failures are inconclusive, not evidence of mismatch.
+                incomplete_scan = 'candidate visual comparison unavailable'
+                break
+        logger.info(
+            'IG v12.64 frame identity: responses=%d, scanned=%d, standalone=%d, '
+            'duration_filtered=%d, duplicates=%d, decoded=%d, matched=%d, '
+            'bytes=%d, complete=%s',
+            len(full), inspected, standalone, duration_filtered, duplicates,
+            decoded, len(accepted), total_bytes, not bool(incomplete_scan))
+        reconstructed, reconstruction_stats = _ig_v1266_reconstruct_same_resource(fragment_records)
+        ranged, range_stats = _ig_v1268_reconstruct_byteranges(fragment_records)
+        # Deduplicate identical assets emitted by two independent assemblers.
+        reconstructed_hashes = {hashlib.sha256(b).digest() for _, b in reconstructed}
+        for resource_url, assembled in ranged:
+            digest = hashlib.sha256(assembled).digest()
+            if digest not in reconstructed_hashes:
+                reconstructed.append((resource_url, assembled))
+                reconstructed_hashes.add(digest)
+        logger.info('IG v12.68 signed byte-range assembly: %s',
+                    ', '.join('%s=%s' % (k, v) for k, v in range_stats.items()))
+        if not incomplete_scan:
+            for resource_url, assembled in reconstructed:
+                if decoded >= max_visual_decodes:
+                    incomplete_scan = 'reconstructed visual decode budget exhausted'
+                    break
+                decoded += 1
+                ok, reason = _ig_v1263_rendered_mp4_match(
+                    page, target, assembled, (t0, t1), (first, second))
+                if ok:
+                    accepted.append((resource_url, assembled))
+                    if len(accepted) > 1:
+                        break
+                elif 'verification unavailable' in reason or 'DOM unavailable' in reason:
+                    incomplete_scan = 'reconstructed visual comparison unavailable'
+                    break
+        logger.info('IG v12.66 strict fMP4 grouping: %s',
+                    ', '.join('%s=%s' % (k, v) for k, v in reconstruction_stats.items()))
+        logger.info('IG v12.65 MP4 box classification: %s',
+                    ', '.join('%s=%d' % (k, v) for k, v in sorted(box_categories.items())) or 'none')
+        logger.info('IG v12.65 MP4 box examples (box names/offset only): %s',
+                    ', '.join('%s=[%s]@%d' % (k, *v) for k, v in sorted(box_examples.items())) or 'none')
+        if incomplete_scan:
+            return None, 'frame identity inconclusive: ' + incomplete_scan
+        if len(accepted) == 1:
+            return accepted[0], 'verified two-frame identity after complete staged scan including strict fMP4 reconstruction'
+        return None, 'none or multiple candidates matched actual Reel frames'
+    except Exception as exc:
+        return None, 'visual frame verification failed: ' + type(exc).__name__
+    finally:
+        try: target.evaluate('v => v.play().catch(()=>{})')
+        except Exception: pass
+        try: target.dispose()
+        except Exception: pass
+
+
+def _ig_v1256_exact_alias_response(url: str):
+    """Authenticated response recovery strictly bound to the foreground Reel.
+
+    Watch actual fetch/xhr video/mp4 response events on the ORIGINAL reel page.
+    Never select an arbitrary page-wide video request or a cover JPEG.
+    """
+    browser = context = page = listener = None
+    attached = False
+    runtime = ''
+    p = None
+    try:
+        p = sync_playwright().start()
+        browser, context, attached, runtime = _ig_v1257_alias_browser_context(p)
+        responses = []
+        page = context.new_page()  # Separate tab, no changes to existing user tabs.
+        page.add_init_script(_IG_V1260_FETCH_PROVENANCE_SCRIPT)
+
+        def on_response(resp):
+            meta = _ig_v1260_mp4_response_meta(resp)
+            if meta and len(responses) < 300:
+                responses.append(meta)
+
+        listener = on_response
+        page.on('response', listener)
+        page.goto(url, wait_until='domcontentloaded', timeout=35000)
+        page.wait_for_timeout(1200)
+        try:
+            page.locator('video').first.evaluate('(v) => v.play().catch(()=>{})', timeout=4000)
+        except Exception:
+            pass
+        page.wait_for_timeout(3000)
+        ev = _ig_v1256_player_evidence(page, url)
+        if not ev:
+            logger.warning('IG v12.60 no single verified playing target Reel; mp4_responses=%d', len(responses))
+            return ('RETRY', '原始 Reel 沒有可驗證的單一正在播放影片')
+        urls, proof = _ig_v1260_bound_player_urls(page, ev)
+        # Never use thumbnail, unrelated fetched Reel, or a guessed URL.
+        logger.info('IG v12.61 response correlation: source=%s, linked_urls=%d, mp4_responses=%d, fetch=%d, media=%d',
+                    proof, len(urls), len(responses),
+                    sum(r['request_type'] in ('fetch', 'xhr') for r in responses),
+                    sum(r['request_type'] == 'media' for r in responses))
+        try:
+            diag = page.evaluate('globalThis.__igReelFetchOwnership?.diagnostics() || {}') or {}
+            logger.info('IG v12.61 provenance diagnostics: chunks=%s, appended=%s, unbound_appends=%s, object_urls=%s',
+                        diag.get('capturedChunks', 0), diag.get('appended', 0),
+                        diag.get('unboundAppends', 0), diag.get('objectUrls', 0))
+        except Exception:
+            pass
+        # Response listener caps its queue at 300; at that boundary we cannot
+        # prove a page-wide visual match is unique among all responses.
+        if len(urls) != 1 and len(responses) >= 300:
+            return ('RETRY', 'Reel MP4 回應超出擷取上限，無法完成唯一身分驗證')
+        frame_verified_body = None
+        if len(urls) != 1:
+            verified, reason = _ig_v1263_visual_bound_response(page, responses, ev)
+            if verified is None:
+                logger.info('IG v12.64 frame verification unavailable: %s', reason)
+                return ('RETRY', 'Reel Fetch 與播放器仍無法安全關聯：' + reason)
+            src, frame_verified_body = verified
+            logger.info('IG v12.64 verified exact foreground Reel through decoded frame identity')
+        else:
+            src = urls[0]
+        matches = [r for r in responses if r['url'] == src]
+        logger.info('IG v12.60 exact foreground MP4 responses=%d, full=%d, ranged=%d',
+                    len(matches), sum(r['status'] == 200 and not r['range'] for r in matches),
+                    sum(r['status'] == 206 or bool(r['range']) for r in matches))
+        body = frame_verified_body
+        # A full 200 can be obtained from the already completed browser
+        # response. Read it only AFTER establishing exact player ownership.
+        for record in matches:
+            if record['status'] != 200 or record['range']:
+                continue
+            try:
+                candidate = record['response'].body()
+            except Exception as exc:
+                logger.info('IG v12.60 bound response body unavailable: %s', type(exc).__name__)
+                continue
+            if candidate and len(candidate) <= 250_000_000 and _is_playable_mp4_body(candidate):
+                if body is None:
+                    body = candidate
+                elif hashlib.sha256(body).digest() != hashlib.sha256(candidate).digest():
+                    return ('RETRY', '同一播放器來源取得不同完整影片；拒絕不確定內容')
+        # If the browser used 206 ranges, reuse the existing range
+        # assembler only for the exact provenance-bound CDN URL.
+        clear_temp()
+        dest = os.path.join(TEMP_DIR, 'ig_1.mp4')
+        if body is not None:
+            with open(dest, 'wb') as f:
+                f.write(body)
+        else:
+            try:
+                _download_complete_mp4_with_ranges(context, src, dest, referer=url)
+            except Exception as exc:
+                logger.warning('IG v12.60 exact foreground MP4 transfer: %s', type(exc).__name__)
+                return ('RETRY', '已關聯 Reel MP4，但完整影片傳輸或範圍重建失敗')
+        valid, reason = _validate_downloaded_media_type(dest, {'type': 'video', 'src': src})
+        if not valid:
+            return ('RETRY', '原 Reel MP4 完整性未通過：' + str(reason))
+        valid_geo, reason_geo = _validate_downloaded_media_geometry(dest, {'type': 'video', 'src': src})
+        if not valid_geo:
+            return ('RETRY', '原 Reel MP4 尺寸驗證未通過：' + str(reason_geo))
+        if not move_files('Instagram_Reel_' + _extract_shortcode(url)):
+            return ('RETRY', '原 Reel MP4 已驗證，但儲存失敗')
+        logger.info('IG v12.60 foreground-bound Fetch MP4 validated and saved')
+        return ('SUCCESS', '原 Reel 影片已驗證並儲存')
+    except Exception as exc:
+        logger.warning('IG v12.60 exact-Reel response capture failed: %s: %s',
+                       type(exc).__name__, str(exc).splitlines()[0][:200])
+        return ('RETRY', 'Reel 原頁面 Fetch 取證失敗：' + type(exc).__name__)
+    finally:
+        if page is not None:
+            try:
+                if listener:
+                    page.remove_listener('response', listener)
+            except Exception:
+                pass
+            try:
+                page.close()
+            except Exception:
+                pass
+        _ig_v1257_close_alias_context(browser, context, attached, runtime)
+        if p is not None:
+            try:
+                p.stop()
+            except Exception:
+                pass
+
+
+def _ig_v1255_resolve_long_reel(url: str) -> str | None:
+    """Resolve a nonstandard /reels/ share alias from the ORIGINAL page.
+
+    Prefer live authenticated IG Parser via the dedicated local Chrome CDP.
+    Otherwise inspect original URL using the normal browser transport. Do not
+    reuse daily Chrome or call an unauthenticated yt-dlp on the alias.
+    """
+    if not _ig_v1255_is_long_reel_share(url):
+        return _normalize_ig_url(url)
+    context = None
+    browser = None
+    page = None
+    attached = False
+    runtime = ""
+    try:
+        with sync_playwright() as p:
+            browser, context, attached, runtime = _ig_v1257_alias_browser_context(p)
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1300)
+            refs = page.evaluate(r"""() => [
+                document.querySelector('link[rel="canonical"]')?.href,
+                document.querySelector('meta[property="og:url"]')?.content,
+                document.querySelector('meta[name="twitter:url"]')?.content,
+                location.href
+            ].filter(Boolean)""") or []
+            canonical = _ig_v1255_strict_canonical_reel(refs)
+            if canonical:
+                logger.info("IG v12.55 verified long Reel alias resolved to canonical shortcode=%s", _extract_shortcode(canonical))
+                return canonical
+            logger.warning("IG v12.57 long Reel canonical absent on authenticated page; checking foreground player")
+            return None
+    except Exception as exc:
+        logger.warning("IG v12.55 long Reel canonical lookup failed: %s", type(exc).__name__)
+        return None
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+        # Playwright CDP close may disconnect/detach only; never close an active
+        # user's browser intentionally. For a regular browser we own, close it.
+        _ig_v1257_close_alias_context(browser, context, attached, runtime)
+
+
 def get_login_status() -> tuple[bool, str]:
-    """Check the dedicated IG Parser Profile without opening a visible browser."""
+    """Return explicit, non-credential-leaking IG login verification states.
+
+    Checks the dedicated IG Parser only. CDP inspection never clicks or changes
+    the account. A locked profile is not equivalent to a logged-out session.
+    Cookie existence alone is not proof the session is accepted by Instagram.
+    """
     user_data_dir = _resolve_chrome_user_data_dir()
     profile_dir = _resolve_chrome_profile_directory()
-
-    if not user_data_dir or not os.path.exists(user_data_dir):
+    if not user_data_dir or not os.path.isdir(user_data_dir):
         return False, "未建立 Profile"
 
     context = None
+    had_cdp_port = _ig_v1253_live_debug_port(user_data_dir) is not None
     try:
         with sync_playwright() as p:
-            context = p.chromium.launch_persistent_context(
-                user_data_dir=user_data_dir,
-                channel="chrome",
-                headless=True,
-                args=[
-                    f"--profile-directory={profile_dir}",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--window-position=-32000,-32000",
-                ],
-            )
-            cookies = context.cookies()
-            names = {
-                str(cookie.get("name") or "")
-                for cookie in cookies
-                if "instagram.com" in str(cookie.get("domain") or "").lower()
-            }
-            if {"sessionid", "ds_user_id"}.issubset(names):
+            live = _ig_v1253_attached_status(p, user_data_dir)
+            if live is not None:
+                return live
+            try:
+                context = p.chromium.launch_persistent_context(
+                    user_data_dir=user_data_dir,
+                    channel="chrome",
+                    headless=True,
+                    args=[
+                        f"--profile-directory={profile_dir}",
+                        "--no-first-run", "--no-default-browser-check",
+                        "--window-position=-32000,-32000",
+                    ],
+                )
+            except Exception as exc:
+                state = _ig_v1251_status_launch_error(str(exc))
+                if had_cdp_port and state == "Profile 使用中":
+                    state = "Profile 使用中（CDP 連線失敗）"
+                _ig_v1255_report_login_check_state(state)
+                return False, state
+
+            try:
+                has_session = _ig_v1251_session_cookie_evidence(context.cookies())
+            except Exception:
+                return False, "Cookie 讀取失敗"
+            page = context.pages[0] if context.pages else context.new_page()
+            try:
+                response = page.goto(
+                    "https://www.instagram.com/",
+                    wait_until="domcontentloaded", timeout=14000,
+                )
+                page.wait_for_timeout(600)
+            except PlaywrightTimeoutError:
+                return False, "驗證逾時"
+            except Exception as exc:
+                return False, _ig_v1251_status_launch_error(str(exc))
+
+            if response is not None and response.status in (429, 500, 502, 503, 504):
+                return False, "網路驗證失敗"
+            current_url = str(page.url or "").lower()
+            if not current_url.startswith(("https://www.instagram.com/", "https://instagram.com/")):
+                return False, "頁面跳轉異常"
+            if any(part in current_url for part in (
+                "/accounts/login", "/accounts/signup", "/challenge/", "/checkpoint/",
+            )):
+                return False, "Session 已失效" if has_session else "未登入"
+            try:
+                state = page.evaluate(r"""() => ({
+                    login: !!document.querySelector('input[name="username"], input[name="password"]'),
+                    authenticatedUI: !!document.querySelector(
+                        'a[href="/direct/inbox/"], a[href="/explore/"], '
+                        + 'a[href="/accounts/activities/"], a[href^="/accounts/edit"]'
+                    )
+                })""") or {}
+            except Exception:
+                state = {}
+            if state.get("login"):
+                return False, "Session 已失效" if has_session else "未登入"
+            if has_session and state.get("authenticatedUI"):
                 return True, "已登入"
-            return False, "未登入"
-    except Exception as e:
-        text = _clean_error_text(str(e))
-        if "user data directory is already in use" in text.lower():
-            return False, "Profile 使用中"
-        return False, "狀態無法確認"
+            if has_session:
+                return False, "Cookie 存在（登入未驗證）"
+            return False, "未登入（無有效 Session Cookie）"
+    except Exception as exc:
+        state = _ig_v1251_status_launch_error(_clean_error_text(str(exc)))
+        _ig_v1255_report_login_check_state(state)
+        return False, state
     finally:
-        try:
-            if context:
+        if context is not None:
+            try:
                 context.close()
-        except Exception:
-            pass
+            except Exception:
+                pass
 
 
 def download(url: str):
     logger.info(
-        "IG v12.49 pipeline active: source-native verified carousel final image + "
+        "IG v12.69 pipeline active: signed byte-range fMP4 reconstruction + corrected SIDX and fragment sequencing + frame-verified Fetch MP4 + stream-provenance Fetch MP4 + Reel media-type integrity + exact long-Reel canonical + verified carousel output isolation + v12.51 login + v12.50 missing-page fallback + "
         "v12.39 transport recovery + no-orphan synchronous task"
     )
     if _L is None:
         setup()
 
-    # v12.37:
-    # prefetch_post_info() already saw Instagram's canonical unavailable/removed
-    # page for this exact shortcode. Do not spend another five minutes running
-    # Instaloader / yt-dlp / persistent-profile verification only to time out.
+    # v12.69: A headless metadata prefetch is not authoritative evidence
+    # that the post is missing. Old in-process cache entries must not prevent
+    # the full download and authenticated/visible-page verification paths.
     if _is_prefetched_missing(url):
-        shortcode = _extract_shortcode(url) or ""
+        _clear_prefetched_missing(url)
         logger.info(
-            f"IG v12.37 terminal MISSING from canonical prefetch evidence: "
-            f"target={shortcode}"
-        )
-        _clear_temp_after_terminal_failure(
-            "MISSING",
-            "canonical missing page confirmed during prefetch",
-        )
-        return (
-            "MISSING",
-            "Instagram canonical unavailable/removed page was confirmed during prefetch",
+            "IG v12.69 ignored inconclusive prefetch MISSING cache: "
+            "target=%s", _extract_shortcode(url) or ""
         )
 
     # v12.33: Capture the remembered profile owner once.  It will be applied
@@ -10334,7 +12031,24 @@ def download(url: str):
         # profile-expanded child downloads under downloads/<profile_id>/.
         _set_current_profile_output_owner(profile_owner_for_task)
 
-        normalized_url = _normalize_ig_url(url)
+        # v12.60: first use the original long-Reel tab where the browser
+        # demonstrably receives MP4 fetch responses. This path has strict
+        # foreground provenance + MP4 gates. Do not run it for normal posts,
+        # carousels or ordinary short-code Reels.
+        alias_result = None
+        if _ig_v1255_is_long_reel_share(url):
+            alias_result = _ig_v1256_exact_alias_response(url)
+            if alias_result[0] == 'SUCCESS':
+                result_box[0] = alias_result
+                return
+        normalized_url = _ig_v1255_resolve_long_reel(url)
+        if normalized_url is None:
+            # No verified canonical ID. Do not try the same failed browser
+            # recovery twice or guess a shortcode by truncation.
+            result_box[0] = alias_result or (
+                'RETRY', 'IG 長格式 Reel 未取得可驗證的原始播放器或 canonical 來源'
+            )
+            return
         is_reel = _is_ig_reel_url(normalized_url)
         is_post = _is_ig_post_url(normalized_url)
 
