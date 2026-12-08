@@ -1,6 +1,6 @@
 # 🚀 Media Batch Downloader
 
-> 目前文件對應：Instagram v12.69、Facebook v15.13、GUI／Queue Manager／Worker 以本機實際版本為準；Threads 需安裝相依套件。**部分 Instagram Reel 尚未通過真實端到端下載驗收。**
+> 目前本機實測 Instagram v12.73；Facebook v15.14 已在工作樹但其新增 Gallery 張數保護尚待針對性實機回歸；GUI／Queue Manager／Worker 以本機實際版本為準。Threads 為實驗性整合，需安裝相依套件。IG v12.74 為另外提供的待驗收候選版，**本 README 不把它視為已驗收的安裝版本**。
 
 Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與批次下載的 Windows 桌面工具，另整合 Threads 公開影片下載功能（依本機實際安裝狀態）。
 
@@ -18,8 +18,8 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 |---|---:|---|
 | `downloader_GUI/main.py` | 本機現行版 | GUI、NO_ACCESS、狀態篩選、右鍵複製、單筆紀錄管理（以程式實際功能為準） |
 | `downloader_GUI/queue_manager.py` | 本機現行版 | 任務紀錄、checkpoint、單筆成功紀錄管理及失敗分類 |
-| `downloader_GUI/downloader/instagram.py` | v12.69 | Reel 假性 MISSING 修正；保留 v12.68 Byte Range／fMP4 重建、原貼文身分及 Carousel 完整性驗證 |
-| `downloader_GUI/downloader/facebook.py` | v15.13 | exact Reel／Post 身分保護、CDN 回應診斷、Gallery 完整性驗證與受眾權限分類 |
+| `downloader_GUI/downloader/instagram.py` | v12.73（本機實測） | 已登入結構化 Carousel 擷取、`img_index` 身分驗證、逐張復原診斷與 JSON／PNG 失敗證據；v12.74 候選版未實機驗收 |
+| `downloader_GUI/downloader/facebook.py` | v15.14（本機工作樹） | 延續 v15.13 Reel／Post 驗證；Gallery 輸出超過鎖定預期張數時保留 `RETRY`，避免假性 exact-count `SUCCESS` |
 | `downloader_GUI/downloader/threads.py` | v1.0.2（以本機檔案為準） | Threads 公開影片下載路由；依賴相關 yt-dlp 擴充 |
 | `downloader_GUI/worker.py` | 本機現行版 | IG／FB／Threads 路由、任務重試及冷卻 |
 
@@ -54,6 +54,9 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 - v12.60–v12.65：加入 Fetch MP4、來源關聯、影格驗證與 MP4 Box／fMP4 分類；這些為診斷和候選驗證機制，不代表所有 Reel 已成功下載。
 - v12.66–v12.68：加入 fMP4 分段、SIDX 與簽章 Byte Range 重建的嚴格驗證；來源、範圍或內容無法可靠對應時維持 `RETRY`。
 - v12.69：修正匿名 Prefetch 將不可用頁面快取為 `MISSING` 並阻止正式下載的問題；未驗證結果使用 `IG_PREFETCH_UNVERIFIED`，由正式下載流程繼續判定。
+- v12.70–v12.72：調整 Carousel 逐張復原的驗證策略、單步操作與診斷；實測 `DgnBRFxExEn` 仍在第 8→9 張遇到 `RETRY`。
+- v12.73：逐張復原失敗時保存經遮蔽的 DOM 診斷 JSON 與本機 PNG 截圖；增加受控備援，失敗仍為 `RETRY`。同一貼文後續在 **authenticated structured extraction** 路徑直接取得 18 張並標記 `SUCCESS`，不能據此宣稱視覺逐張復原已成功。
+- v12.74（候選）：只對逐張復原路徑提高畫面完整可見主圖的優先權，針對第 8→9 張舊圖仍部分可見的問題；離線測試通過，**尚未完成登入環境實機驗收**。
 
 ## Facebook
 
@@ -72,6 +75,7 @@ Media Batch Downloader 是一套用於 Instagram / Facebook 連結預處理與�
 - v15.6–v15.9：目標 Reel 可視播放器、播放狀態、Request / Response 分類與分段流媒體診斷。
 - v15.10：在有已確認 numeric Reel ID 時，yt-dlp fallback 優先使用 `https://www.facebook.com/reel/<ID>`；仍要求身分及獨立完整影片驗證。
 - v15.11–v15.13：單張 Story Response recovery、CDN 快取診斷與候選失敗原因記錄；來源／大小／身分驗證不放寬。
+- v15.14：Gallery 若 `unique output > locked expected count`，不得標記為 `exact-count SUCCESS`，改保留 `RETRY`；不任意裁掉檔案。已通過離線邊界檢查，但針對此情境的 FB 實機回歸尚未完成。
 - 實測參考：`https://www.facebook.com/share/18RPdnbB5e/` 的 43 張圖片，以及 `https://www.facebook.com/share/p/1CL5rhrkPa/` 的單張圖片，先前本機 Log 顯示 `SUCCESS`，應保留為回歸案例；並不代表目前所有 FB 貼文都成功。
 
 ---
@@ -388,6 +392,9 @@ Instaloader 401
 
 ## Carousel
 
+- 實機案例（2026-12-08）：`https://www.instagram.com/p/DgnBRFxExEn/?img_index=8` 在 v12.73 透過已登入 IG Parser Profile 結構化擷取，Log 顯示 `count=18`、`requested=8/18` integrity accepted、TEMP 有效 18 個檔案、Worker `SUCCESS`；GUI 同批 5／5 標示 `SUCCESS`。這是**檔案數量與指定頁來源的程式驗證**，不等同逐張人工目視順序驗收。
+- 此案例之前 v12.71–v12.73 的視覺逐張回復曾卡第 8→9 張；成功是走另一條結構化擷取路徑，需保留未驗證限制。
+- v12.73 失敗診斷存放於 `downloader_GUI/data/ig_carousel_diagnostics/`（JSON／PNG），可能包含畫面上的私人資訊；不要提交 Git。
 - shortcode 必須完全一致。
 - 不可抓推薦貼文。
 - 不可漏第一張或忽略 `img_index`。
@@ -432,6 +439,7 @@ expected == unique verified output
 target=5
 output=5 → SUCCESS
 output=4 → RETRY
+output=6 → RETRY（v15.14 over-count guard）
 ```
 
 不接受推薦貼文、背景圖片、avatar、comment 圖片、鄰近貼文、重複內容或不屬於 exact post identity 的 media。
@@ -520,6 +528,11 @@ data/tasks_snapshot.tsv
 ## Instagram
 
 ```text
+IG v12.73 pipeline active
+IG authenticated structured extraction complete: count=18
+IG v12.43 requested-slide integrity accepted: requested=8/18
+IG Playwright 已成功寫入 18 個媒體
+IG v12.73 local carousel evidence: ...
 IG v12.49 verified source-native best-available
 IG structured caption resolved
 IG structured account resolved
@@ -537,7 +550,8 @@ IG 第 N 個影片完整 MP4 重建完成
 ## Facebook
 
 ```text
-FB v15.9 integrated pipeline active
+FB v15.14 gallery over-count guard
+FB v15.13 integrated pipeline active
 authenticated share resolved
 effective target identity
 canonical post exact scope
@@ -600,13 +614,35 @@ FB Parser 已登入，目標 canonical post 也已辨識，但目前帳號沒有
 
 ```powershell
 cd downloader_GUI
-python -m py_compile main.py queue_manager.py worker.py downloader\instagram.py downloader\facebook.py downloader\fb_contracts.py
+python -m py_compile main.py queue_manager.py worker.py downloader\instagram.py downloader\facebook.py downloader\fb_contracts.py downloader\threads.py
 python .\main.py
 ```
 
 ---
 
 # 版本紀錄
+
+## 2026-12-08：IG v12.73 實機成功／FB v15.14 防假成功
+
+### IG `DgnBRFxExEn` 18 張 Carousel
+
+- 指定分享網址包含 `?img_index=8`；原先 v12.69–v12.73 的視覺逐張復原，多次在第 8→9 張無法驗證切換，回報 `RETRY`，沒有強行接受錯圖。
+- v12.73 失敗診斷發現第 8→9 張時，舊圖已部分滑出可視區域，旁邊存在另一張圖片；此現象提示主圖選取可能需要以可視位置優先，但不能單靠座標認定完整修復。
+- **後續同一 v12.73 實機成功**：`IG authenticated structured extraction complete: count=18`、`requested-slide integrity accepted: requested=8/18`、`TEMP 有效檔案=18`、`IG 多檔完成 (18 個)`，Worker 與 GUI 顯示 `SUCCESS`。
+- 本次成功是已登入 Profile 的 **structured extraction**，不是 `_recover_ig_partial_carousel()` 逐張點擊修復成功的證明；尚未取得每張人工目視順序比對紀錄。
+- 同批另外一筆 7 張 Carousel 與三筆 Reel 的先前測試也回報 `SUCCESS`；本次不將它延伸解釋成所有 IG 網址均可下載。
+
+### IG v12.74（候選，未正式驗收）
+
+- 為逐張復原主圖選取新增可視畫面優先模式，避免已滑出畫面的舊圖因高解析度評分被優先選取。
+- 此候選版提供的離線模擬測試與原有回歸測試通過，但**尚無此 18 張貼文在 v12.74 Windows 已登入環境完整下載的 Log**；因此本 README 的實機已驗證版仍標示 v12.73。
+
+### FB v15.14
+
+- 相簿鎖定張數為 N 時，若實際得到超過 N 個唯一輸出，不再以 `>=N` 當作完整成功；維持 `RETRY` 等待目標範圍確認。
+- 已確認程式差異與離線檢查；仍需 FB 實際多圖案例驗收。此處不宣稱 FB 所有相簿已修正。
+
+---
 
 ## 2026-12-06 版本文件更新（IG v12.69 / FB v15.13）
 
@@ -729,9 +765,22 @@ python .\main.py
 # Git Commit / Push（保護現有功能）
 
 - **先下載本次更新後的完整 `README.md` 到 repository 根目錄**。不可將只有幾十行的 `README_UPDATE.md` 覆蓋正式 README。
-- 建議使用同時提供的 `Commit_Push_Media_Batch_Downloader.ps1`；僅提交指定 README 與正式程式碼檔，不會自動 `git add .`。
+- 使用下方直接可貼入 PowerShell 的 Git 命令；只加入 `README.md`，不使用 `.ps1`，也不執行 `git add .`。
 - `README_v12.69_update_backup.md`、`*.bak`、Parser Chrome Profile、Cookie、下載媒體與尚未審查的兩份 `install_threads.py`／`tests/` 均不自動提交。
-- 腳本包含 Python 語法編譯、`git diff --check`、遠端 `fetch`／非快轉檢查；檢查失敗就停止，不強制推送。
+- Commit 前應先確認目前程式版號與本 README 相符，執行 `git diff --check`，並確認遠端更新後再 Push；不強制推送。
 - 語法測試並非真實 IG／FB 下載驗收，對應真實案例仍應另外執行回歸。
+
+```powershell
+cd C:\Users\Rossi\Documents\Claude\media-batch-downloader
+git status
+git add -- README.md
+git diff --cached --check
+git diff --cached --stat
+git commit -m "docs: document IG v12.73 validation and FB v15.14 guard"
+git push origin main
+git status
+```
+
+若 `git diff --cached --check` 出錯或遠端已有新 Commit，請先處理後再提交或推送。
 
 ---

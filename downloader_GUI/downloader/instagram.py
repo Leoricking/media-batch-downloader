@@ -1,3 +1,4 @@
+# v12.73 Verified single-step keyboard fallback + bounded local carousel evidence
 # v12.54 Integrated exact missing confirmation; preserve v12.53 CDP login and v12.52 carousel isolation
 # v12.53 Live IG Parser CDP status + multi-account support (download pipeline unchanged)
 # v12.52 Exact Structured Carousel Output Isolation + Login Status v12.51
@@ -9669,6 +9670,199 @@ def _attach_exact_visual_highres_variants(item: dict) -> dict:
     return item
 
 
+def _ig_v1272_carousel_diagnostic(page, shortcode: str) -> dict:
+    """Read-only active-carousel evidence; never dispatch navigation or collect other posts."""
+    if not _is_target_shortcode_context(page, shortcode):
+        return {"scope": "mismatch"}
+    try:
+        result = page.evaluate(r"""() => {
+          const visible = el => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden' &&
+              parseFloat(st.opacity || '1') > 0 && r.width > 1 && r.height > 1 &&
+              r.bottom > 0 && r.right > 0 && r.left < innerWidth && r.top < innerHeight;
+          };
+          const dialogs = [...document.querySelectorAll('div[role="dialog"]')].filter(visible);
+          const root = dialogs.length ? dialogs[dialogs.length - 1] :
+            [...document.querySelectorAll('article')].find(visible);
+          if (!root) return {root:'none', scrollY:Math.round(scrollY)};
+          const rect = root.getBoundingClientRect();
+          const buttons = [...root.querySelectorAll('button,[role="button"]')].filter(visible);
+          const next = buttons.filter(el => {
+            const label = (el.getAttribute('aria-label') || '').toLowerCase();
+            return /next|下一|次へ/.test(label) && !/previous|上一|back/.test(label);
+          }).slice(0, 6).map(el => {
+            const r = el.getBoundingClientRect();
+            return {x:Math.round(r.x+r.width/2), y:Math.round(r.y+r.height/2),
+              disabled:el.disabled === true || el.getAttribute('aria-disabled') === 'true'};
+          });
+          const active = [...root.querySelectorAll('[aria-current="true"],[aria-selected="true"], [aria-current="step"]')]
+            .filter(visible).slice(0, 8).map(el => ({
+              tag:el.tagName.toLowerCase(), label:(el.getAttribute('aria-label') || '').slice(0,60)
+            }));
+          return {root:dialogs.length?'dialog':'article', scrollY:Math.round(scrollY),
+            rootTop:Math.round(rect.top), rootBottom:Math.round(rect.bottom), next, active};
+        }""")
+        return result if isinstance(result, dict) else {"state": "unavailable"}
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+
+
+def _ig_v1273_carousel_evidence(page, shortcode: str) -> dict:
+    """Redacted visual DOM facts. No cookies, full signed media URLs or page HTML."""
+    if not _is_target_shortcode_context(page, shortcode):
+        return {"scope": "mismatch"}
+    try:
+        result = page.evaluate(r"""() => {
+          const vw=innerWidth, vh=innerHeight;
+          const visible=e=>{
+            const r=e.getBoundingClientRect(),s=getComputedStyle(e);
+            return r.width>2&&r.height>2&&r.right>0&&r.bottom>0&&r.left<vw&&
+              r.top<vh&&s.visibility!=='hidden'&&s.display!=='none'&&
+              Number(s.opacity||1)>0;
+          };
+          const pos=e=>{const r=e.getBoundingClientRect();return {
+            x:Math.round(r.left),y:Math.round(r.top),w:Math.round(r.width),
+            h:Math.round(r.height)};};
+          const basename=u=>{try{return new URL(u,location.href).pathname.split('/').pop().slice(0,115)}
+            catch(e){return ''}};
+          const named=e=>String(e.getAttribute('aria-label')||e.getAttribute('title')||
+            e.querySelector('svg[aria-label]')?.getAttribute('aria-label')||'').slice(0,72);
+          const media=[...document.querySelectorAll('img,video')].filter(visible)
+            .map(e=>({tag:e.tagName.toLowerCase(),box:pos(e),
+              key:basename(e.currentSrc||e.src||''),inLink:!!e.closest('a[href*="/p/"]'),
+              nearest:e.closest('article')?'article':e.closest('[role="dialog"]')?'dialog':'none'}))
+            .filter(x=>x.box.w>=100&&x.box.h>=100)
+            .sort((a,b)=>b.box.w*b.box.h-a.box.w*a.box.h).slice(0,12);
+          const buttons=[...document.querySelectorAll('button,[role="button"]')].filter(visible)
+            .map(e=>({label:named(e),box:pos(e),disabled:e.disabled===true||
+              e.getAttribute('aria-disabled')==='true'}))
+            .filter(x=>/next|下一|次へ|prev|上一/i.test(x.label)).slice(0,20);
+          const dots=[...document.querySelectorAll('[aria-current],[aria-selected]')]
+            .filter(visible).map(e=>({tag:e.tagName.toLowerCase(),label:named(e),
+              current:e.getAttribute('aria-current'),selected:e.getAttribute('aria-selected')}))
+            .slice(0,20);
+          return {viewport:[vw,vh],scrollY:Math.round(scrollY),media,buttons,dots,
+            dialogCount:document.querySelectorAll('[role="dialog"]').length,
+            articleCount:document.querySelectorAll('article').length};
+        }""")
+        return result if isinstance(result, dict) else {"state": "unavailable"}
+    except Exception as exc:
+        return {"error": type(exc).__name__}
+
+
+def _ig_v1273_save_carousel_diagnostics(page, shortcode: str, index: int,
+                                        before: dict, after: dict, *, phase: str) -> None:
+    """Save local bounded forensic evidence only on a failed slide transition."""
+    try:
+        out = Path(DATA_DIR) / "ig_carousel_diagnostics"
+        out.mkdir(parents=True, exist_ok=True)
+        safe_code = re.sub(r"[^A-Za-z0-9_-]", "", shortcode)[:25]
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        stem = f"{safe_code}_slide{index:02d}_{phase}_{stamp}"
+        record = {"version": "12.73", "shortcode": safe_code, "index": index,
+                  "phase": phase, "before": before, "after": after}
+        (out / f"{stem}.json").write_text(
+            json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        try:
+            page.screenshot(path=str(out / f"{stem}.png"), full_page=False,
+                            timeout=5000)
+        except Exception as exc:
+            logger.warning(f"IG v12.73 screenshot unavailable: {type(exc).__name__}")
+        logger.warning(f"IG v12.73 local carousel evidence: {out / stem}")
+    except Exception as exc:
+        logger.warning(f"IG v12.73 diagnostic write failed: {type(exc).__name__}")
+
+
+def _ig_v1273_observe_distinct_slide(page, shortcode: str, previous_key: str,
+                                      polls: int = 24) -> tuple[bool, list]:
+    observed = []
+    for _ in range(polls):
+        if not _is_target_shortcode_context(page, shortcode):
+            return False, observed
+        current = _get_current_slide_main_media(page)
+        current_key = _media_key_from_url(current[0].get("src", "")) if current else ""
+        if current_key and current_key != previous_key:
+            return True, observed
+        if current_key and current_key not in observed:
+            observed.append(current_key[:115])
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            break
+    return False, observed
+
+
+def _advance_ig_recovery_one_verified_slide(page, shortcode: str, previous_key: str,
+                                            slide_index: int, required_count: int) -> bool:
+    """Bounded post-scoped step, followed by an evidence-based single fallback.
+
+    The first click is still the existing verified-media Next selector. A single
+    keyboard fallback is allowed ONLY after its image key remained unchanged
+    throughout the observation window, and never accepts unverified media.
+    """
+    if not previous_key or not _is_target_shortcode_context(page, shortcode):
+        return False
+    before = _ig_v1273_carousel_evidence(page, shortcode)
+    if not _click_next_ig(page):
+        logger.warning(f"IG v12.73 target Next absent: index={slide_index}/{required_count}")
+        _ig_v1273_save_carousel_diagnostics(page, shortcode, slide_index,
+                                            before, _ig_v1273_carousel_evidence(page, shortcode),
+                                            phase="no_next")
+        return False
+    moved, observed = _ig_v1273_observe_distinct_slide(page, shortcode, previous_key, 32)
+    if moved:
+        logger.info(f"IG v12.73 verified click: index={slide_index}/{required_count}, target={shortcode}")
+        return True
+    if not _is_target_shortcode_context(page, shortcode):
+        return False
+
+    # Evidence before the fallback is kept even if the alternative succeeds.
+    after_click = _ig_v1273_carousel_evidence(page, shortcode)
+    logger.warning(f"IG v12.73 click unchanged: index={slide_index}/{required_count}, "
+                   f"previous={previous_key[:100]!r}, observed={observed[:4]}, "
+                   f"media={after_click.get('media', [])[:2]}, "
+                   f"buttons={after_click.get('buttons', [])[:4]}")
+    # Do not use keypress if the current image vanished; a still-loading slide
+    # could be overwritten by an additional navigation input.
+    current = _get_current_slide_main_media(page)
+    current_key = _media_key_from_url(current[0].get("src", "")) if current else ""
+    if current_key != previous_key:
+        _ig_v1273_save_carousel_diagnostics(page, shortcode, slide_index,
+                                            before, after_click, phase="ambiguous")
+        return False
+    try:
+        rect = _get_main_ig_media_rect(page)
+        if not rect or float(rect.get("visibleArea") or 0) < 45000:
+            _ig_v1273_save_carousel_diagnostics(page, shortcode, slide_index,
+                                                before, after_click, phase="no_media_frame")
+            return False
+        page.mouse.move(float(rect["x"]), float(rect["y"]))
+        page.keyboard.press("ArrowRight")
+    except Exception as exc:
+        logger.warning(f"IG v12.73 keyboard fallback unavailable: {type(exc).__name__}")
+        _ig_v1273_save_carousel_diagnostics(page, shortcode, slide_index,
+                                            before, after_click, phase="fallback_unavailable")
+        return False
+    moved, secondary_observed = _ig_v1273_observe_distinct_slide(
+        page, shortcode, previous_key, 32
+    )
+    if moved:
+        logger.info(f"IG v12.73 verified keyboard recovery: "
+                    f"index={slide_index}/{required_count}, target={shortcode}")
+        return True
+    final = _ig_v1273_carousel_evidence(page, shortcode)
+    logger.warning(f"IG v12.73 transition unverified: index={slide_index}/{required_count}, "
+                   f"before_key={previous_key[:100]!r}, "
+                   f"observed={secondary_observed[:4]}, "
+                   f"root={_ig_v1272_carousel_diagnostic(page, shortcode)}")
+    _ig_v1273_save_carousel_diagnostics(page, shortcode, slide_index,
+                                        after_click, final, phase="unverified")
+    return False
+
+
 def _recover_ig_partial_carousel(context, shortcode: str, harvested_media: dict,
                                   required_count: int = 0):
     """One target-scoped fresh-page walk after ignored direct-index navigation.
@@ -9712,11 +9906,10 @@ def _recover_ig_partial_carousel(context, shortcode: str, harvested_media: dict,
             pass
         for slide_index in range(1, required_count + 1):
             if slide_index > 1:
-                if not _click_next_ig_locked_keycheck(recovery_page, shortcode):
-                    logger.warning(
-                        f"IG v12.41 verified advance unavailable: "
-                        f"index={slide_index}/{required_count}, target={shortcode}"
-                    )
+                previous_key = _media_key_from_url(collected[-1].get("src", ""))
+                if not _advance_ig_recovery_one_verified_slide(
+                    recovery_page, shortcode, previous_key, slide_index, required_count
+                ):
                     return []
             if not _is_target_shortcode_context(recovery_page, shortcode):
                 return []
@@ -11992,7 +12185,7 @@ def get_login_status() -> tuple[bool, str]:
 
 def download(url: str):
     logger.info(
-        "IG v12.69 pipeline active: signed byte-range fMP4 reconstruction + corrected SIDX and fragment sequencing + frame-verified Fetch MP4 + stream-provenance Fetch MP4 + Reel media-type integrity + exact long-Reel canonical + verified carousel output isolation + v12.51 login + v12.50 missing-page fallback + "
+        "IG v12.73 pipeline active: signed byte-range fMP4 reconstruction + corrected SIDX and fragment sequencing + frame-verified Fetch MP4 + stream-provenance Fetch MP4 + Reel media-type integrity + exact long-Reel canonical + verified carousel output isolation + v12.51 login + v12.50 missing-page fallback + "
         "v12.39 transport recovery + no-orphan synchronous task"
     )
     if _L is None:

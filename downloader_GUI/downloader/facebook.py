@@ -10355,7 +10355,7 @@ def _fb_v143_exact_direct_photo_candidates(page, target_fbid: str) -> list[dict]
 
 
 def _collect_fb_media_playwright(url: str):
-    logger.info("FB v15.13 integrated pipeline active: exact Reel player recovery + v15.5 bounded yt-dlp + v15.4 strict guards")
+    logger.info("FB v15.14 integrated pipeline active: exact Reel player recovery + v15.5 bounded yt-dlp + v15.4 strict guards")
     canonical_owner_v146, canonical_post_id_v146 = _fb_v146_parse_canonical_post_url(url)
     generic_share_token_v147 = _fb_v147_parse_generic_share_url(url)
     try:
@@ -12392,6 +12392,23 @@ def _collect_fb_media_playwright(url: str):
                         "Facebook exact post media was visible but all validated transfers failed; "
                         "keep RETRY because no proof of deletion or missing permissions"
                     )
+
+            # v15.14: a gallery with MORE unique output files than the locked
+            # expected count cannot honestly be called "exact-count" complete.
+            # Do not arbitrarily trim files (which can silently omit true slides)
+            # or move them into the final destination as SUCCESS. Keep source
+            # evidence for the next retry rather than accepting mixed-in media.
+            if gallery_target and int(gallery_target) > 1 and success_count > int(gallery_target):
+                logger.warning(
+                    f"FB v15.14 gallery over-count guard: "
+                    f"outputs={success_count}, expected={gallery_target}; "
+                    "return RETRY instead of false exact-count SUCCESS"
+                )
+                clear_temp()
+                return "RETRY", (
+                    f"Facebook gallery count mismatch {success_count}/"
+                    f"{gallery_target}; check target scope and retry"
+                )
 
             # v13.0 Centralized gallery contract.  This preserves the legacy strict
             # behavior, but the decision now lives in one pure/tested contract instead
