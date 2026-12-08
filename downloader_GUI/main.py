@@ -939,7 +939,7 @@ class App:
         """建立任務清單右鍵選單。v12.23 restore batch copy shortcuts."""
         self._tree_context_menu = tk.Menu(self.root, tearoff=0)
         self._tree_context_menu.add_command(
-            label="複製連結",
+            label="複製這一筆的連結（僅 1 筆）",
             command=self._copy_context_url,
         )
         self._tree_context_menu.add_command(
@@ -947,7 +947,7 @@ class App:
             command=self._copy_context_row,
         )
         self._tree_context_menu.add_command(
-            label="複製選取列 Post Title",
+            label="複製這一筆的標題（僅 1 筆）",
             command=self._copy_context_title,
         )
         self._tree_context_menu.add_separator()
@@ -965,11 +965,11 @@ class App:
         )
         self._tree_context_menu.add_separator()
         self._tree_context_menu.add_command(
-            label="複製目前篩選 URL",
+            label="批次複製所有篩選結果的連結（多筆）",
             command=self._copy_current_filtered_urls,
         )
         self._tree_context_menu.add_command(
-            label="複製目前篩選 Post Title",
+            label="批次複製所有篩選結果的標題（多筆）",
             command=self._copy_current_filtered_titles,
         )
         self._tree_context_menu.add_separator()
@@ -995,23 +995,23 @@ class App:
         )
         self._tree_context_menu.add_separator()
         self._tree_context_menu.add_command(
-            label="複製 FAILED Post Title",
+            label="批次複製所有失敗標題（多筆）",
             command=lambda: self._copy_status_titles("FAILED"),
         )
         self._tree_context_menu.add_command(
-            label="複製 MISSING Post Title",
+            label="批次複製所有不存在貼文的標題（多筆）",
             command=lambda: self._copy_status_titles("MISSING"),
         )
         self._tree_context_menu.add_command(
-            label="複製 RETRY Post Title",
+            label="批次複製所有待重試標題（多筆）",
             command=lambda: self._copy_status_titles("RETRY"),
         )
         self._tree_context_menu.add_command(
-            label="複製 NO_ACCESS Post Title",
+            label="批次複製所有無權限貼文的標題（多筆）",
             command=lambda: self._copy_status_titles("NO_ACCESS"),
         )
         self._tree_context_menu.add_command(
-            label="複製全部未成功 Post Title",
+            label="批次複製全部未成功標題（多筆）",
             command=self._copy_unsuccessful_titles,
         )
 
